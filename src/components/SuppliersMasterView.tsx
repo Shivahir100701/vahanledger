@@ -1,0 +1,387 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Download, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { apiRequest, exportToCsv, formatINR } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
+import { ConfirmModal } from './ConfirmModal';
+import { AiOcrButton, AiOcrScannerModal, OcrExtractedRecord } from './AiOcrScannerModal';
+
+export interface SupplierRow {
+  id: number;
+  supplierName: string;
+  supplierType: 'fuel_pump' | 'workshop' | 'tyre_vendor' | 'spare_parts' | 'market_vehicle_owner' | 'other';
+  gstin: string | null;
+  address: string | null;
+  contactPerson: string | null;
+  mobile: string;
+  email: string | null;
+  paymentTermsDays: number;
+  openingBalance: string;
+  balanceType: 'cr' | 'dr';
+  status: 'active' | 'inactive';
+}
+
+const emptySupplier = {
+  supplierName: '',
+  supplierType: 'fuel_pump' as SupplierRow['supplierType'],
+  gstin: '',
+  address: '',
+  contactPerson: '',
+  mobile: '',
+  email: '',
+  paymentTermsDays: 15,
+  openingBalance: '0',
+  balanceType: 'cr' as 'cr' | 'dr',
+  status: 'active' as 'active' | 'inactive',
+};
+
+export function SuppliersMasterView() {
+  const { erp, hasPermission } = useAuth();
+  const [rows, setRows] = useState<SupplierRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState('all');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [form, setForm] = useState(emptySupplier);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<SupplierRow | null>(null);
+  const [ocrOpen, setOcrOpen] = useState(false);
+  const [ocrBanner, setOcrBanner] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    try {
+      setLoading(true);
+      const res = await apiRequest<SupplierRow[]>('/api/masters/suppliers');
+      setRows(res);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load suppliers');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (erp?.activeCompany.id) loadData();
+  }, [erp?.activeCompany.id, loadData]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return rows.filter((r) => {
+      if (typeFilter !== 'all' && r.supplierType !== typeFilter) return false;
+      if (!q) return true;
+      return (
+        r.supplierName.toLowerCase().includes(q) ||
+        (r.gstin || '').toLowerCase().includes(q) ||
+        r.mobile.includes(q)
+      );
+    });
+  }, [rows, search, typeFilter]);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setError(null);
+    setOcrBanner(null);
+    setForm(emptySupplier);
+    setDrawerOpen(true);
+  };
+
+  const openEdit = (r: SupplierRow) => {
+    setEditingId(r.id);
+    setError(null);
+    setOcrBanner(null);
+    setForm({
+      supplierName: r.supplierName,
+      supplierType: r.supplierType,
+      gstin: r.gstin || '',
+      address: r.address || '',
+      contactPerson: r.contactPerson || '',
+      mobile: r.mobile,
+      email: r.email || '',
+      paymentTermsDays: r.paymentTermsDays,
+      openingBalance: r.openingBalance,
+      balanceType: r.balanceType,
+      status: r.status,
+    });
+    setDrawerOpen(true);
+  };
+
+  const applyOcrSupplier = (rec: OcrExtractedRecord) => {
+    const f = rec.fields || {};
+    const validTypes = ['fuel_pump', 'workshop', 'tyre_vendor', 'spare_parts', 'market_vehicle_owner', 'other'];
+    setForm((prev) => ({
+      ...prev,
+      supplierName: f.supplierName ? String(f.supplierName) : prev.supplierName,
+      supplierType: validTypes.includes(String(f.supplierType))
+        ? (f.supplierType as SupplierRow['supplierType'])
+        : prev.supplierType,
+      gstin: f.gstin ? String(f.gstin).toUpperCase() : prev.gstin,
+      address: f.address ? String(f.address) : prev.address,
+      contactPerson: f.contactPerson ? String(f.contactPerson) : prev.contactPerson,
+      mobile: f.mobile ? String(f.mobile) : prev.mobile,
+      email: f.email ? String(f.email) : prev.email,
+      paymentTermsDays: f.paymentTermsDays ? Number(f.paymentTermsDays) || prev.paymentTermsDays : prev.paymentTermsDays,
+    }));
+    setOcrBanner(`AI OCR applied from ${rec.sourceFileName}. Review details and save.`);
+    setDrawerOpen(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setSaving(true);
+      setError(null);
+      if (editingId) {
+        await apiRequest(`/api/masters/suppliers/${editingId}`, { method: 'PUT', body: form });
+      } else {
+        await apiRequest('/api/masters/suppliers', { method: 'POST', body: form });
+      }
+      setDrawerOpen(false);
+      await loadData();
+    } catch (err: any) {
+      setError(err?.message || 'Could not save supplier');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleteTarget) return;
+    try {
+      setSaving(true);
+      await apiRequest(`/api/masters/suppliers/${deleteTarget.id}`, { method: 'DELETE' });
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err: any) {
+      setError(err?.message || 'Could not delete supplier');
+      setDeleteTarget(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-slate-900">Supplier & Fuel Pump Master</h1>
+          <p className="text-xs text-slate-500 mt-1">
+            Diesel bunks, tyre vendors, workshops, spare parts suppliers & attached vehicle owners
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => exportToCsv('supplier_master', filtered as any[])}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>CSV</span>
+          </button>
+          {hasPermission('masters.write') && (
+            <>
+              <AiOcrButton
+                label="AI OCR Vendor / GST"
+                onClick={() => {
+                  if (!drawerOpen) {
+                    setEditingId(null);
+                    setForm(emptySupplier);
+                  }
+                  setOcrOpen(true);
+                }}
+              />
+              <button
+                type="button"
+                onClick={openCreate}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>New Supplier</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {error && !drawerOpen && (
+        <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">{error}</div>
+      )}
+
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3 rounded-lg border border-slate-200">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search supplier name, GSTIN, or mobile..."
+            className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+          />
+        </div>
+        <select
+          value={typeFilter}
+          onChange={(e) => setTypeFilter(e.target.value)}
+          className="px-3 py-2 text-xs rounded-md border border-slate-200 bg-white"
+        >
+          <option value="all">All Categories</option>
+          <option value="fuel_pump">Fuel Pump / Diesel Bunk</option>
+          <option value="workshop">Workshop / Repair</option>
+          <option value="tyre_vendor">Tyre Vendor</option>
+          <option value="spare_parts">Spare Parts</option>
+          <option value="market_vehicle_owner">Market Vehicle Owner</option>
+          <option value="other">Other Vendor</option>
+        </select>
+      </div>
+
+      <div className="rounded-lg bg-white border border-slate-200 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                <th className="py-2.5 px-4">Supplier Name</th>
+                <th className="py-2.5 px-3">Category</th>
+                <th className="py-2.5 px-3">GSTIN</th>
+                <th className="py-2.5 px-3">Contact</th>
+                <th className="py-2.5 px-3 text-right">Opening Bal.</th>
+                <th className="py-2.5 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 text-xs">
+              {loading ? (
+                <tr><td colSpan={6} className="py-8 text-center text-slate-400">Loading suppliers...</td></tr>
+              ) : filtered.length === 0 ? (
+                <tr><td colSpan={6} className="py-10 text-center text-slate-500">No suppliers found.</td></tr>
+              ) : (
+                filtered.map((s) => (
+                  <tr key={s.id} className="hover:bg-slate-50/80">
+                    <td className="py-2.5 px-4">
+                      <div className="font-semibold text-slate-900">{s.supplierName}</div>
+                      <div className="text-slate-500">{s.address || '-'}</div>
+                    </td>
+                    <td className="py-2.5 px-3 capitalize text-slate-700">
+                      {s.supplierType.replace(/_/g, ' ')}
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-700">{s.gstin || '-'}</td>
+                    <td className="py-2.5 px-3">
+                      <div>{s.contactPerson || '-'}</div>
+                      <div className="font-mono text-slate-500">{s.mobile} · {s.paymentTermsDays}d</div>
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {formatINR(s.openingBalance)} {s.balanceType.toUpperCase()}
+                    </td>
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      {hasPermission('masters.write') && (
+                        <button type="button" onClick={() => openEdit(s)} className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer">
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {hasPermission('masters.delete') && (
+                        <button type="button" onClick={() => setDeleteTarget(s)} className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40">
+          <div className="w-full max-w-lg bg-white h-full overflow-y-auto border-l border-slate-200 p-6 flex flex-col">
+            <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200">
+              <h2 className="font-display text-lg font-bold text-slate-900">
+                {editingId ? 'Edit Supplier' : 'New Supplier / Fuel Pump'}
+              </h2>
+              <div className="flex items-center gap-2">
+                <AiOcrButton compact label="AI OCR Bill" onClick={() => setOcrOpen(true)} />
+                <button type="button" onClick={() => setDrawerOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+            {ocrBanner && (
+              <div className="mt-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-800 flex items-center justify-between gap-2">
+                <span>{ocrBanner}</span>
+                <button type="button" onClick={() => setOcrBanner(null)} className="text-indigo-500 hover:text-indigo-800 cursor-pointer">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>}
+            <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Supplier / Pump Name *</label>
+                  <input required value={form.supplierName} onChange={(e) => setForm({ ...form, supplierName: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                  <select value={form.supplierType} onChange={(e) => setForm({ ...form, supplierType: e.target.value as any })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300">
+                    <option value="fuel_pump">Fuel Pump / Diesel Bunk</option>
+                    <option value="workshop">Workshop / Repair</option>
+                    <option value="tyre_vendor">Tyre Vendor</option>
+                    <option value="spare_parts">Spare Parts</option>
+                    <option value="market_vehicle_owner">Market Vehicle Owner</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">GSTIN</label>
+                  <input value={form.gstin} onChange={(e) => setForm({ ...form, gstin: e.target.value.toUpperCase() })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 uppercase" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Contact Person</label>
+                  <input value={form.contactPerson} onChange={(e) => setForm({ ...form, contactPerson: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Mobile *</label>
+                  <input required value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Payment Terms (Days)</label>
+                  <input type="number" min={0} value={form.paymentTermsDays} onChange={(e) => setForm({ ...form, paymentTermsDays: Number(e.target.value) })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Opening Balance (₹)</label>
+                  <input type="number" step="0.01" value={form.openingBalance} onChange={(e) => setForm({ ...form, openingBalance: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
+                  <textarea rows={2} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
+                </div>
+              </div>
+              <div className="pt-4 border-t border-slate-200 flex justify-end gap-2">
+                <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">Cancel</button>
+                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
+                  {saving ? 'Saving...' : 'Save Supplier'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete supplier "${deleteTarget?.supplierName}"?`}
+        description="Suppliers linked to existing diesel slips cannot be deleted."
+        busy={saving}
+        onConfirm={handleDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      <AiOcrScannerModal
+        open={ocrOpen}
+        module="supplier"
+        title="AI OCR — Supplier, Fuel Pump & Vendor GST Scanner"
+        subtitle="Upload fuel pump bill, workshop invoice, or vendor GST certificate to auto-fill Supplier Name, GSTIN, Address & Contact."
+        onClose={() => setOcrOpen(false)}
+        onApplyRecord={applyOcrSupplier}
+      />
+    </div>
+  );
+}

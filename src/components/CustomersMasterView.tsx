@@ -1,0 +1,872 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Download, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { apiRequest, exportToCsv, formatINR } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
+import { ConfirmModal } from './ConfirmModal';
+import { AiOcrButton, AiOcrScannerModal, OcrExtractedRecord } from './AiOcrScannerModal';
+import { SearchableSelect } from './SearchableSelect';
+
+export interface CustomerRow {
+  id: number;
+  customerName: string;
+  companyName: string;
+  gstin: string | null;
+  pan: string | null;
+  address: string | null;
+  billingAddress: string | null;
+  contactPerson: string | null;
+  mobile: string;
+  email: string | null;
+  paymentTermsDays: number;
+  creditLimit: string;
+  openingBalance: string;
+  balanceType: 'dr' | 'cr';
+  status: 'active' | 'inactive';
+}
+
+export interface PartyRow {
+  id: number;
+  partyType: 'consignor' | 'consignee' | 'both';
+  name: string;
+  gstin: string | null;
+  address: string | null;
+  city: string | null;
+  contactPerson: string | null;
+  mobile: string | null;
+  linkedCustomerId: number | null;
+  billingMode: 'billed_to_customer' | 'billed_to_consignor' | 'billed_to_consignee' | 'to_pay';
+  status: 'active' | 'inactive';
+}
+
+const emptyCustomer = {
+  customerName: '',
+  companyName: '',
+  gstin: '',
+  pan: '',
+  address: '',
+  billingAddress: '',
+  contactPerson: '',
+  mobile: '',
+  email: '',
+  paymentTermsDays: 30,
+  creditLimit: '500000',
+  openingBalance: '0',
+  balanceType: 'dr' as 'dr' | 'cr',
+  status: 'active' as 'active' | 'inactive',
+};
+
+const emptyParty = {
+  partyType: 'both' as 'consignor' | 'consignee' | 'both',
+  name: '',
+  gstin: '',
+  address: '',
+  city: '',
+  contactPerson: '',
+  mobile: '',
+  linkedCustomerId: '' as string | number,
+  billingMode: 'billed_to_customer' as PartyRow['billingMode'],
+  status: 'active' as 'active' | 'inactive',
+};
+
+export function CustomersMasterView({ initialMode = 'customers' }: { initialMode?: 'customers' | 'parties' }) {
+  const { erp, hasPermission } = useAuth();
+  const [mode, setMode] = useState<'customers' | 'parties'>(initialMode);
+  const [customers, setCustomers] = useState<CustomerRow[]>([]);
+  const [parties, setParties] = useState<PartyRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [customerForm, setCustomerForm] = useState(emptyCustomer);
+  const [partyForm, setPartyForm] = useState(emptyParty);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: number; name: string; kind: 'customers' | 'parties' } | null>(null);
+  const [ocrOpen, setOcrOpen] = useState(false);
+  const [ocrBanner, setOcrBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  const loadData = useCallback(async () => {
+    try {
+      setLoading(true);
+      const [cRes, pRes] = await Promise.all([
+        apiRequest<CustomerRow[]>('/api/masters/customers'),
+        apiRequest<PartyRow[]>('/api/masters/parties'),
+      ]);
+      setCustomers(cRes);
+      setParties(pRes);
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to load masters');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (erp?.activeCompany.id) loadData();
+  }, [erp?.activeCompany.id, loadData]);
+
+  // Keyboard shortcut Alt+N for fast ERP entry
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === 'n' && hasPermission('masters.write')) {
+        e.preventDefault();
+        openCreate();
+      } else if (e.key === 'Escape' && drawerOpen) {
+        setDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  });
+
+  const customerMap = useMemo(() => new Map(customers.map((c) => [c.id, c.customerName])), [customers]);
+
+  const filteredCustomers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return customers.filter((c) => {
+      if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        c.customerName.toLowerCase().includes(q) ||
+        c.companyName.toLowerCase().includes(q) ||
+        (c.gstin || '').toLowerCase().includes(q) ||
+        c.mobile.includes(q)
+      );
+    });
+  }, [customers, search, statusFilter]);
+
+  const filteredParties = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return parties.filter((p) => {
+      if (statusFilter !== 'all' && p.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        p.name.toLowerCase().includes(q) ||
+        (p.gstin || '').toLowerCase().includes(q) ||
+        (p.city || '').toLowerCase().includes(q)
+      );
+    });
+  }, [parties, search, statusFilter]);
+
+  const customerOptions = useMemo(
+    () =>
+      customers.map((c) => ({
+        value: String(c.id),
+        label: c.customerName,
+        subLabel: c.gstin || c.companyName || undefined,
+      })),
+    [customers]
+  );
+
+  const openCreate = () => {
+    setEditingId(null);
+    setFormError(null);
+    setOcrBanner(null);
+    setCustomerForm(emptyCustomer);
+    setPartyForm(emptyParty);
+    setDrawerOpen(true);
+  };
+
+  const openEditCustomer = (row: CustomerRow) => {
+    setMode('customers');
+    setEditingId(row.id);
+    setFormError(null);
+    setOcrBanner(null);
+    setCustomerForm({
+      customerName: row.customerName,
+      companyName: row.companyName,
+      gstin: row.gstin || '',
+      pan: row.pan || '',
+      address: row.address || '',
+      billingAddress: row.billingAddress || '',
+      contactPerson: row.contactPerson || '',
+      mobile: row.mobile,
+      email: row.email || '',
+      paymentTermsDays: row.paymentTermsDays,
+      creditLimit: row.creditLimit,
+      openingBalance: row.openingBalance,
+      balanceType: row.balanceType,
+      status: row.status,
+    });
+    setDrawerOpen(true);
+  };
+
+  const openEditParty = (row: PartyRow) => {
+    setMode('parties');
+    setEditingId(row.id);
+    setFormError(null);
+    setOcrBanner(null);
+    setPartyForm({
+      partyType: row.partyType,
+      name: row.name,
+      gstin: row.gstin || '',
+      address: row.address || '',
+      city: row.city || '',
+      contactPerson: row.contactPerson || '',
+      mobile: row.mobile || '',
+      linkedCustomerId: row.linkedCustomerId || '',
+      billingMode: row.billingMode,
+      status: row.status,
+    });
+    setDrawerOpen(true);
+  };
+
+  const applyOcrCustomer = (rec: OcrExtractedRecord) => {
+    const f = rec.fields || {};
+    const m = rec.matchedMasters || {};
+    const gstin = f.gstin ? String(f.gstin).toUpperCase() : '';
+    const derivedPan = f.pan ? String(f.pan).toUpperCase() : gstin.length >= 12 ? gstin.slice(2, 12) : '';
+
+    if (mode === 'customers') {
+      setCustomerForm((prev) => ({
+        ...prev,
+        customerName: f.customerName ? String(f.customerName) : f.companyName ? String(f.companyName) : prev.customerName,
+        companyName: f.companyName ? String(f.companyName) : f.customerName ? String(f.customerName) : prev.companyName,
+        gstin: gstin || prev.gstin,
+        pan: derivedPan || prev.pan,
+        address: f.address ? String(f.address) : prev.address,
+        billingAddress: f.billingAddress ? String(f.billingAddress) : f.address ? String(f.address) : prev.billingAddress,
+        contactPerson: f.contactPerson ? String(f.contactPerson) : prev.contactPerson,
+        mobile: f.mobile ? String(f.mobile) : prev.mobile,
+        email: f.email ? String(f.email) : prev.email,
+        paymentTermsDays: f.paymentTermsDays ? Number(f.paymentTermsDays) || prev.paymentTermsDays : prev.paymentTermsDays,
+      }));
+    } else {
+      setPartyForm((prev) => ({
+        ...prev,
+        name: f.customerName ? String(f.customerName) : f.companyName ? String(f.companyName) : prev.name,
+        gstin: gstin || prev.gstin,
+        address: f.address ? String(f.address) : prev.address,
+        contactPerson: f.contactPerson ? String(f.contactPerson) : prev.contactPerson,
+        mobile: f.mobile ? String(f.mobile) : prev.mobile,
+        linkedCustomerId: m.customer?.id ? String(m.customer.id) : prev.linkedCustomerId,
+      }));
+    }
+
+    setOcrBanner(
+      m.customer?.label
+        ? `AI OCR applied from ${rec.sourceFileName} · Matched existing customer: ${m.customer.label}`
+        : `AI OCR applied from ${rec.sourceFileName}. Review extracted GSTIN and address before saving.`
+    );
+    setDrawerOpen(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      setSaving(true);
+      setFormError(null);
+      if (mode === 'customers') {
+        const payload = {
+          ...customerForm,
+          companyName: customerForm.companyName.trim() || customerForm.customerName.trim(),
+          billingAddress: customerForm.billingAddress.trim() || customerForm.address.trim(),
+        };
+        if (editingId) {
+          await apiRequest(`/api/masters/customers/${editingId}`, { method: 'PUT', body: payload });
+        } else {
+          await apiRequest('/api/masters/customers', { method: 'POST', body: payload });
+        }
+      } else {
+        const payload = {
+          ...partyForm,
+          linkedCustomerId: partyForm.linkedCustomerId ? Number(partyForm.linkedCustomerId) : null,
+        };
+        if (editingId) {
+          await apiRequest(`/api/masters/parties/${editingId}`, { method: 'PUT', body: payload });
+        } else {
+          await apiRequest('/api/masters/parties', { method: 'POST', body: payload });
+        }
+      }
+      setDrawerOpen(false);
+      await loadData();
+    } catch (err: any) {
+      setFormError(err?.message || 'Could not save record');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    try {
+      setSaving(true);
+      await apiRequest(`/api/masters/${deleteTarget.kind}/${deleteTarget.id}`, { method: 'DELETE' });
+      setDeleteTarget(null);
+      await loadData();
+    } catch (err: any) {
+      setFormError(err?.message || 'Delete failed');
+      setDeleteTarget(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-slate-900">
+            {mode === 'customers' ? 'Customer Master' : 'Consignor & Consignee Master'}
+          </h1>
+          <p className="text-xs text-slate-500 mt-1">
+            Duplicate detection active on Name, GSTIN, and Mobile · Press Alt+N for quick entry
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
+            <button
+              type="button"
+              onClick={() => setMode('customers')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                mode === 'customers' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Customers ({customers.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('parties')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                mode === 'parties' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Consignors & Consignees ({parties.length})
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              exportToCsv(
+                mode === 'customers' ? 'customer_master' : 'consignors_consignees',
+                (mode === 'customers' ? filteredCustomers : filteredParties) as any[]
+              )
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>CSV</span>
+          </button>
+          {hasPermission('masters.write') && (
+            <>
+              <AiOcrButton
+                label="AI OCR GST / Bill"
+                onClick={() => {
+                  if (!drawerOpen) {
+                    setEditingId(null);
+                    setCustomerForm(emptyCustomer);
+                    setPartyForm(emptyParty);
+                  }
+                  setOcrOpen(true);
+                }}
+              />
+              <button
+                type="button"
+                onClick={openCreate}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{mode === 'customers' ? 'New Customer' : 'New Party'}</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {formError && !drawerOpen && (
+        <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700 flex items-center justify-between">
+          <span>{formError}</span>
+          <button type="button" onClick={() => setFormError(null)} className="text-red-500 hover:text-red-700 cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Filter Bar */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3 rounded-lg border border-slate-200">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={
+              mode === 'customers'
+                ? 'Search by customer, company, GSTIN, or mobile...'
+                : 'Search by party name, city, or GSTIN...'
+            }
+            className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+          />
+        </div>
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+          {(['all', 'active', 'inactive'] as const).map((st) => (
+            <button
+              key={st}
+              type="button"
+              onClick={() => setStatusFilter(st)}
+              className={`px-2.5 py-1 text-xs font-medium rounded capitalize cursor-pointer ${
+                statusFilter === st ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              }`}
+            >
+              {st}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Table */}
+      <div className="rounded-lg bg-white border border-slate-200 overflow-hidden">
+        <div className="overflow-x-auto">
+          {mode === 'customers' ? (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                  <th className="py-2.5 px-4">Customer / Legal Entity</th>
+                  <th className="py-2.5 px-3">GSTIN / PAN</th>
+                  <th className="py-2.5 px-3">Contact</th>
+                  <th className="py-2.5 px-3 text-right">Terms / Limit</th>
+                  <th className="py-2.5 px-3 text-right">Opening Bal.</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {loading ? (
+                  <tr><td colSpan={7} className="py-8 text-center text-slate-400">Loading customers...</td></tr>
+                ) : filteredCustomers.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-10 text-center text-slate-500">
+                      No customers found. Click &ldquo;New Customer&rdquo; to register your first client account.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredCustomers.map((c) => (
+                    <tr key={c.id} className="hover:bg-slate-50/80">
+                      <td className="py-2.5 px-4">
+                        <div className="font-semibold text-slate-900">{c.customerName}</div>
+                        <div className="text-slate-500">{c.companyName}</div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-700">
+                        <div>{c.gstin || 'Unregistered'}</div>
+                        {c.pan && <div className="text-slate-400">PAN {c.pan}</div>}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <div className="text-slate-800">{c.contactPerson || '-'}</div>
+                        <div className="font-mono text-slate-500">{c.mobile}</div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                        <div className="text-slate-900">{formatINR(c.creditLimit)}</div>
+                        <div className="text-slate-500">{c.paymentTermsDays} days</div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                        {formatINR(c.openingBalance)} {c.balanceType.toUpperCase()}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span className={c.status === 'active' ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                          {c.status === 'active' ? 'Active' : 'Inactive'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        {hasPermission('masters.write') && (
+                          <button
+                            type="button"
+                            onClick={() => openEditCustomer(c)}
+                            className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer"
+                            title="Edit customer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {hasPermission('masters.delete') && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget({ id: c.id, name: c.customerName, kind: 'customers' })}
+                            className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer"
+                            title="Delete customer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                  <th className="py-2.5 px-4">Party Name</th>
+                  <th className="py-2.5 px-3">Role / City</th>
+                  <th className="py-2.5 px-3">GSTIN</th>
+                  <th className="py-2.5 px-3">Linked Customer</th>
+                  <th className="py-2.5 px-3">Billing Config</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-xs">
+                {loading ? (
+                  <tr><td colSpan={6} className="py-8 text-center text-slate-400">Loading parties...</td></tr>
+                ) : filteredParties.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-10 text-center text-slate-500">
+                      No consignors or consignees registered yet.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredParties.map((p) => (
+                    <tr key={p.id} className="hover:bg-slate-50/80">
+                      <td className="py-2.5 px-4">
+                        <div className="font-semibold text-slate-900">{p.name}</div>
+                        <div className="text-slate-500">{p.contactPerson || '-'} · {p.mobile || '-'}</div>
+                      </td>
+                      <td className="py-2.5 px-3 capitalize text-slate-700">
+                        {p.partyType} · {p.city || '-'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-700">{p.gstin || '-'}</td>
+                      <td className="py-2.5 px-3 text-slate-700">
+                        {p.linkedCustomerId ? customerMap.get(p.linkedCustomerId) || `#${p.linkedCustomerId}` : 'Unlinked'}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600">
+                        {p.billingMode.replace(/_/g, ' ')}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        {hasPermission('masters.write') && (
+                          <button
+                            type="button"
+                            onClick={() => openEditParty(p)}
+                            className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {hasPermission('masters.delete') && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget({ id: p.id, name: p.name, kind: 'parties' })}
+                            className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+
+      {/* Slide-Over Entry Drawer */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40">
+          <div className="w-full max-w-xl bg-white h-full overflow-y-auto border-l border-slate-200 p-6 flex flex-col">
+            <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200">
+              <h2 className="font-display text-lg font-bold text-slate-900">
+                {editingId
+                  ? mode === 'customers'
+                    ? 'Edit Customer'
+                    : 'Edit Consignor / Consignee'
+                  : mode === 'customers'
+                  ? 'Register New Customer'
+                  : 'Register Consignor / Consignee'}
+              </h2>
+              <div className="flex items-center gap-2">
+                <AiOcrButton compact label="AI OCR GST" onClick={() => setOcrOpen(true)} />
+                <button type="button" onClick={() => setDrawerOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {ocrBanner && (
+              <div className="mt-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-800 flex items-center justify-between gap-2">
+                <span>{ocrBanner}</span>
+                <button type="button" onClick={() => setOcrBanner(null)} className="text-indigo-500 hover:text-indigo-800 cursor-pointer">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {formError && (
+              <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                {formError}
+              </div>
+            )}
+
+            <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1">
+              {mode === 'customers' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Customer Display Name *</label>
+                    <input
+                      required
+                      value={customerForm.customerName}
+                      onChange={(e) => setCustomerForm({ ...customerForm, customerName: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      placeholder="e.g. Bharat Petrochem Logistics"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Registered Company Name *</label>
+                    <input
+                      required
+                      value={customerForm.companyName}
+                      onChange={(e) => setCustomerForm({ ...customerForm, companyName: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      placeholder="e.g. Bharat Petrochem Industries Ltd."
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">GSTIN</label>
+                    <input
+                      value={customerForm.gstin}
+                      onChange={(e) => {
+                        const val = e.target.value.toUpperCase();
+                        setCustomerForm({
+                          ...customerForm,
+                          gstin: val,
+                          pan: val.length >= 12 && !customerForm.pan ? val.slice(2, 12) : customerForm.pan,
+                        });
+                      }}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 uppercase"
+                      placeholder="27AAACB4192D1Z4"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">PAN (auto-filled from GSTIN)</label>
+                    <input
+                      value={customerForm.pan}
+                      onChange={(e) => setCustomerForm({ ...customerForm, pan: e.target.value.toUpperCase() })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 uppercase"
+                      placeholder="AAACB4192D"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Contact Person</label>
+                    <input
+                      value={customerForm.contactPerson}
+                      onChange={(e) => setCustomerForm({ ...customerForm, contactPerson: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Mobile Number *</label>
+                    <input
+                      required
+                      value={customerForm.mobile}
+                      onChange={(e) => setCustomerForm({ ...customerForm, mobile: e.target.value })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                      placeholder="9820145120"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+                    <input
+                      type="email"
+                      value={customerForm.email}
+                      onChange={(e) => setCustomerForm({ ...customerForm, email: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Office / Site Address</label>
+                    <textarea
+                      rows={2}
+                      value={customerForm.address}
+                      onChange={(e) => setCustomerForm({ ...customerForm, address: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Billing Address (defaults to office address)</label>
+                    <textarea
+                      rows={2}
+                      value={customerForm.billingAddress}
+                      onChange={(e) => setCustomerForm({ ...customerForm, billingAddress: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Payment Terms (Days)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={customerForm.paymentTermsDays}
+                      onChange={(e) => setCustomerForm({ ...customerForm, paymentTermsDays: Number(e.target.value) })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Credit Limit (₹)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={customerForm.creditLimit}
+                      onChange={(e) => setCustomerForm({ ...customerForm, creditLimit: e.target.value })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Opening Balance (₹)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={customerForm.openingBalance}
+                      onChange={(e) => setCustomerForm({ ...customerForm, openingBalance: e.target.value })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Balance Type & Status</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={customerForm.balanceType}
+                        onChange={(e) => setCustomerForm({ ...customerForm, balanceType: e.target.value as 'dr' | 'cr' })}
+                        className="px-2 py-2 text-xs rounded-md border border-slate-300"
+                      >
+                        <option value="dr">Dr (Receivable)</option>
+                        <option value="cr">Cr (Advance)</option>
+                      </select>
+                      <select
+                        value={customerForm.status}
+                        onChange={(e) => setCustomerForm({ ...customerForm, status: e.target.value as 'active' | 'inactive' })}
+                        className="px-2 py-2 text-xs rounded-md border border-slate-300"
+                      >
+                        <option value="active">Active</option>
+                        <option value="inactive">Inactive</option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Consignor / Consignee Name *</label>
+                    <input
+                      required
+                      value={partyForm.name}
+                      onChange={(e) => setPartyForm({ ...partyForm, name: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Party Type</label>
+                    <select
+                      value={partyForm.partyType}
+                      onChange={(e) => setPartyForm({ ...partyForm, partyType: e.target.value as any })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    >
+                      <option value="both">Both Consignor & Consignee</option>
+                      <option value="consignor">Consignor Only</option>
+                      <option value="consignee">Consignee Only</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">GSTIN</label>
+                    <input
+                      value={partyForm.gstin}
+                      onChange={(e) => setPartyForm({ ...partyForm, gstin: e.target.value.toUpperCase() })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 uppercase"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Linked Customer</label>
+                    <SearchableSelect
+                      options={customerOptions}
+                      value={String(partyForm.linkedCustomerId || '')}
+                      onChange={(val) => setPartyForm({ ...partyForm, linkedCustomerId: val })}
+                      placeholder="Select customer (type 2+ chars)..."
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Billing Configuration</label>
+                    <select
+                      value={partyForm.billingMode}
+                      onChange={(e) => setPartyForm({ ...partyForm, billingMode: e.target.value as any })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    >
+                      <option value="billed_to_customer">Billed to Linked Customer</option>
+                      <option value="billed_to_consignor">Billed to Consignor</option>
+                      <option value="billed_to_consignee">Billed to Consignee</option>
+                      <option value="to_pay">To-Pay at Unloading</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">City</label>
+                    <input
+                      value={partyForm.city}
+                      onChange={(e) => setPartyForm({ ...partyForm, city: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Mobile</label>
+                    <input
+                      value={partyForm.mobile}
+                      onChange={(e) => setPartyForm({ ...partyForm, mobile: e.target.value })}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
+                    <textarea
+                      rows={2}
+                      value={partyForm.address}
+                      onChange={(e) => setPartyForm({ ...partyForm, address: e.target.value })}
+                      className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-4 border-t border-slate-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+                >
+                  {saving ? 'Saving...' : editingId ? 'Save Changes' : 'Save Record'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <ConfirmModal
+        open={Boolean(deleteTarget)}
+        title={`Delete ${deleteTarget?.name || 'record'}?`}
+        description="This permanently removes the master record from PostgreSQL. Records referenced by LRs or transactions are protected and cannot be deleted."
+        busy={saving}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      <AiOcrScannerModal
+        open={ocrOpen}
+        module="customer"
+        title="AI OCR — Customer & Consignor/Consignee GST Certificate Scanner"
+        subtitle="Upload GST registration certificate, visiting card, or invoice header to auto-fill Name, GSTIN, PAN, Address & Contact."
+        onClose={() => setOcrOpen(false)}
+        onApplyRecord={applyOcrCustomer}
+      />
+    </div>
+  );
+}

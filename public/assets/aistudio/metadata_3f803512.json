@@ -1,0 +1,6 @@
+{
+  "name": "SHREE RAMESHWAR TRANSLINE - Rameshwar Group ERP",
+  "description": "Complete Offline Logistics & Fleet Management ERP for SHREE RAMESHWAR TRANSLINE PVT. LTD. — Road Transportation, Tanker Logistics, Chemical Transportation and Fleet Management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,920 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  FileImage,
+  FileText,
+  Loader2,
+  RefreshCw,
+  ScanLine,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+
+export type OcrModuleKey =
+  | 'lr'
+  | 'purchase_bill'
+  | 'diesel'
+  | 'expense'
+  | 'vehicle'
+  | 'driver'
+  | 'customer'
+  | 'supplier';
+
+export interface OcrMasterMatch {
+  id?: number;
+  value: string;
+  label: string;
+  rawExtracted: string;
+  score: number;
+  matchType: 'exact' | 'similar';
+}
+
+export interface OcrExtractedRecord {
+  recordIndex: number;
+  sourceFileIndex: number;
+  sourceFileName: string;
+  summary: string;
+  fields: Record<string, any>;
+  fieldConfidence: Record<string, 'high' | 'medium' | 'low' | 'unreadable'>;
+  unreadableFields: string[];
+  warnings: string[];
+  needsConfirmation: boolean;
+  matchedMasters: Record<string, OcrMasterMatch>;
+}
+
+export interface OcrSourceFilePayload {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+interface LocalSelectedFile {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+}
+
+interface FieldSpec {
+  key: string;
+  label: string;
+  type?: 'text' | 'number' | 'date';
+}
+
+const MODULE_FIELD_SPECS: Record<OcrModuleKey, FieldSpec[]> = {
+  lr: [
+    { key: 'lrNumber', label: 'LR Number' },
+    { key: 'lrDate', label: 'LR Date', type: 'date' },
+    { key: 'vehicleNumber', label: 'Vehicle Reg. No' },
+    { key: 'driverName', label: 'Driver Name' },
+    { key: 'customerName', label: 'Billing Customer' },
+    { key: 'consignorName', label: 'Consignor (Sender)' },
+    { key: 'consigneeName', label: 'Consignee (Receiver)' },
+    { key: 'productName', label: 'Product / Cargo' },
+    { key: 'loadingStation', label: 'Loading Station' },
+    { key: 'destinationStation', label: 'Destination Station' },
+    { key: 'grossWeight', label: 'Gross Weight (MT)', type: 'number' },
+    { key: 'tareWeight', label: 'Tare Weight (MT)', type: 'number' },
+    { key: 'netWeight', label: 'Net Weight (MT)', type: 'number' },
+    { key: 'freightRate', label: 'Freight Rate (₹)', type: 'number' },
+    { key: 'gstRate', label: 'GST %', type: 'number' },
+    { key: 'poNumber', label: 'PO Number' },
+    { key: 'gatePassNumber', label: 'Gate Pass No' },
+    { key: 'remarks', label: 'Remarks' },
+  ],
+  purchase_bill: [
+    { key: 'supplierName', label: 'Supplier / Vendor' },
+    { key: 'supplierGstin', label: 'Vendor GSTIN' },
+    { key: 'vendorBillNo', label: 'Vendor Invoice No' },
+    { key: 'billDate', label: 'Bill Date', type: 'date' },
+    { key: 'dueDate', label: 'Due Date', type: 'date' },
+    { key: 'vehicleNumber', label: 'Vehicle No (Optional)' },
+    { key: 'gstMode', label: 'GST Mode (CGST_SGST / IGST / Exempt)' },
+    { key: 'tdsRate', label: 'TDS %', type: 'number' },
+    { key: 'otherCharges', label: 'Other Charges (₹)', type: 'number' },
+    { key: 'remarks', label: 'Remarks' },
+  ],
+  diesel: [
+    { key: 'entryDate', label: 'Entry Date', type: 'date' },
+    { key: 'vehicleNumber', label: 'Vehicle Reg. No' },
+    { key: 'driverName', label: 'Driver Name' },
+    { key: 'pumpName', label: 'Fuel Pump / Station' },
+    { key: 'quantityLitres', label: 'Quantity (Litres)', type: 'number' },
+    { key: 'ratePerLitre', label: 'Rate / Litre (₹)', type: 'number' },
+    { key: 'odometerReading', label: 'Odometer KM', type: 'number' },
+    { key: 'paymentMode', label: 'Payment Mode (credit/cash/card/bank)' },
+    { key: 'invoiceNumber', label: 'Slip / Invoice No' },
+    { key: 'remarks', label: 'Remarks' },
+  ],
+  expense: [
+    { key: 'expenseDate', label: 'Expense Date', type: 'date' },
+    { key: 'vehicleNumber', label: 'Vehicle Reg. No' },
+    { key: 'category', label: 'Expense Category' },
+    { key: 'amount', label: 'Amount (₹)', type: 'number' },
+    { key: 'paymentMode', label: 'Payment Mode (bank/cash/fastag/credit)' },
+    { key: 'referenceNumber', label: 'Receipt / Ref No' },
+    { key: 'remarks', label: 'Remarks' },
+  ],
+  vehicle: [
+    { key: 'registrationNumber', label: 'Registration Number' },
+    { key: 'vehicleType', label: 'Vehicle Type' },
+    { key: 'ownerName', label: 'Owner Name' },
+    { key: 'chassisNumber', label: 'Chassis Number' },
+    { key: 'engineNumber', label: 'Engine Number' },
+    { key: 'insuranceExpiry', label: 'Insurance Expiry', type: 'date' },
+    { key: 'fitnessExpiry', label: 'Fitness Expiry', type: 'date' },
+    { key: 'permitExpiry', label: 'Permit Expiry', type: 'date' },
+    { key: 'pucExpiry', label: 'PUC Expiry', type: 'date' },
+    { key: 'fastagId', label: 'FASTag ID' },
+    { key: 'capacityMt', label: 'Capacity (MT)', type: 'number' },
+  ],
+  driver: [
+    { key: 'fullName', label: 'Driver Full Name' },
+    { key: 'fatherName', label: "Father's Name (S/o)" },
+    { key: 'mobile', label: 'Mobile Number' },
+    { key: 'licenceNumber', label: 'Driving Licence No' },
+    { key: 'licenceExpiry', label: 'Licence Expiry', type: 'date' },
+    { key: 'vehicleNumber', label: 'Vehicle No (Optional)' },
+    { key: 'address', label: 'Address' },
+    { key: 'documentNotes', label: 'Document Notes' },
+  ],
+  customer: [
+    { key: 'customerName', label: 'Customer Name' },
+    { key: 'companyName', label: 'Company Legal Name' },
+    { key: 'gstin', label: 'GSTIN' },
+    { key: 'pan', label: 'PAN' },
+    { key: 'contactPerson', label: 'Contact Person' },
+    { key: 'mobile', label: 'Mobile Number' },
+    { key: 'email', label: 'Email' },
+    { key: 'address', label: 'Address' },
+  ],
+  supplier: [
+    { key: 'supplierName', label: 'Supplier / Pump Name' },
+    { key: 'supplierType', label: 'Category (fuel_pump/workshop/tyre_vendor/spare_parts/other)' },
+    { key: 'gstin', label: 'GSTIN' },
+    { key: 'contactPerson', label: 'Contact Person' },
+    { key: 'mobile', label: 'Mobile Number' },
+    { key: 'email', label: 'Email' },
+    { key: 'address', label: 'Address' },
+  ],
+};
+
+export function AiOcrButton({
+  onClick,
+  label = 'AI OCR Scan',
+  compact = false,
+}: {
+  onClick: () => void;
+  label?: string;
+  compact?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex items-center gap-1.5 font-semibold rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 hover:border-indigo-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+        compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
+      }`}
+    >
+      <ScanLine className="w-3.5 h-3.5" />
+      <span>{label}</span>
+    </button>
+  );
+}
+
+export function AiOcrScannerModal({
+  open,
+  module,
+  title,
+  subtitle,
+  onClose,
+  onApplyRecord,
+}: {
+  open: boolean;
+  module: OcrModuleKey;
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  onApplyRecord: (
+    record: OcrExtractedRecord,
+    sourceFile?: OcrSourceFilePayload
+  ) => void;
+}) {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<LocalSelectedFile[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [records, setRecords] = useState<OcrExtractedRecord[]>([]);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [confirmedMap, setConfirmedMap] = useState<Record<number, boolean>>({});
+  const [appliedSet, setAppliedSet] = useState<Set<number>>(new Set());
+
+  const activeRecord = records[activeIdx] || null;
+  const activeFile = activeRecord ? files[activeRecord.sourceFileIndex] || files[0] : null;
+  const specs = useMemo(() => MODULE_FIELD_SPECS[module] || [], [module]);
+
+  if (!open) return null;
+
+  const optimizeImageForOcr = async (file: File, rawDataUrl: string): Promise<{ dataUrl: string; mimeType: string }> => {
+    if (!file.type.startsWith('image/') || file.size < 450 * 1024) {
+      return { dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' };
+    }
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const MAX_DIM = 1600;
+        let { width, height } = img;
+        if (width > MAX_DIM || height > MAX_DIM) {
+          const scale = Math.min(MAX_DIM / width, MAX_DIM / height);
+          width = Math.round(width * scale);
+          height = Math.round(height * scale);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' });
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL('image/jpeg', 0.85);
+        resolve({ dataUrl: compressed, mimeType: 'image/jpeg' });
+      };
+      img.onerror = () => resolve({ dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' });
+      img.src = rawDataUrl;
+    });
+  };
+
+  const formatOcrError = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        const msg = parsed?.error?.message || parsed?.message;
+        if (msg) return String(msg);
+      } catch {
+        // ignore
+      }
+    }
+    return raw;
+  };
+
+  const handleFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setError(null);
+    const incoming = Array.from(fileList);
+    if (files.length + incoming.length > 8) {
+      setError('You can upload up to 8 images/PDFs in one OCR batch.');
+      return;
+    }
+
+    const readPromises = incoming.map(
+      (f) =>
+        new Promise<LocalSelectedFile>((resolve, reject) => {
+          if (f.size > 8 * 1024 * 1024) {
+            reject(new Error(`"${f.name}" exceeds 8 MB limit.`));
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = async () => {
+            const rawUrl = String(reader.result || '');
+            const optimized = await optimizeImageForOcr(f, rawUrl);
+            resolve({
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              fileName: f.name,
+              mimeType: optimized.mimeType,
+              sizeBytes: f.size,
+              dataUrl: optimized.dataUrl,
+            });
+          };
+          reader.onerror = () => reject(new Error(`Could not read "${f.name}"`));
+          reader.readAsDataURL(f);
+        })
+    );
+
+    try {
+      const loaded = await Promise.all(readPromises);
+      setFiles((prev) => [...prev, ...loaded]);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load selected files');
+    }
+  };
+
+  const handleRunOcr = async () => {
+    if (files.length === 0) {
+      setError('Please add at least one photo or PDF document to scan.');
+      return;
+    }
+    try {
+      setScanning(true);
+      setError(null);
+      setRecords([]);
+      setAppliedSet(new Set());
+      setConfirmedMap({});
+
+      const res = await apiRequest<{
+        records: OcrExtractedRecord[];
+        model: string;
+        filesProcessed: number;
+      }>('/api/ai/ocr', {
+        method: 'POST',
+        body: {
+          module,
+          files: files.map((f) => ({
+            fileName: f.fileName,
+            mimeType: f.mimeType,
+            dataBase64: f.dataUrl,
+          })),
+        },
+      });
+
+      setRecords(res.records || []);
+      setActiveIdx(0);
+    } catch (err: any) {
+      setError(
+        formatOcrError(
+          err?.message || 'AI OCR extraction failed. Please check image clarity and try again.'
+        )
+      );
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const updateField = (key: string, value: any) => {
+    setRecords((prev) =>
+      prev.map((rec, idx) =>
+        idx === activeIdx
+          ? {
+              ...rec,
+              fields: {
+                ...rec.fields,
+                [key]: value,
+              },
+            }
+          : rec
+      )
+    );
+  };
+
+  const updatePurchaseItem = (itemIdx: number, patch: Record<string, any>) => {
+    setRecords((prev) =>
+      prev.map((rec, idx) => {
+        if (idx !== activeIdx) return rec;
+        const curr = Array.isArray(rec.fields.items) ? rec.fields.items : [];
+        return {
+          ...rec,
+          fields: {
+            ...rec.fields,
+            items: curr.map((it: any, i: number) => (i === itemIdx ? { ...it, ...patch } : it)),
+          },
+        };
+      })
+    );
+  };
+
+  const handleApplyCurrent = (closeAfter: boolean) => {
+    if (!activeRecord) return;
+    if (activeRecord.needsConfirmation && !confirmedMap[activeIdx]) {
+      setError('Please review/edit the highlighted unreadable fields and check the confirmation box first.');
+      return;
+    }
+    setError(null);
+    const srcFile = files[activeRecord.sourceFileIndex] || files[0];
+    onApplyRecord(
+      activeRecord,
+      srcFile
+        ? {
+            fileName: srcFile.fileName,
+            mimeType: srcFile.mimeType,
+            dataBase64: srcFile.dataUrl,
+          }
+        : undefined
+    );
+    const nextApplied = new Set(appliedSet);
+    nextApplied.add(activeIdx);
+    setAppliedSet(nextApplied);
+
+    if (closeAfter || activeIdx >= records.length - 1) {
+      onClose();
+    } else {
+      setActiveIdx(activeIdx + 1);
+    }
+  };
+
+  const resetAll = () => {
+    setFiles([]);
+    setRecords([]);
+    setActiveIdx(0);
+    setConfirmedMap({});
+    setAppliedSet(new Set());
+    setError(null);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-3 sm:p-5">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-indigo-50/90 via-blue-50/70 to-white flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base font-bold text-slate-900 truncate">{title}</h2>
+              <p className="text-xs text-slate-600 truncate">
+                {subtitle ||
+                  'Upload single or multiple images/PDFs · Auto-matches master Vehicle, Customer, Consignor & Product · Prompts confirmation for unreadable text'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {error && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              {files.length > 0 && !scanning && records.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleRunOcr()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-red-600 text-white hover:bg-red-700 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Retry Scan</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Step 1: Multi-File Upload */}
+          {records.length === 0 ? (
+            <div className="space-y-4">
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleFilesSelected(e.dataTransfer.files);
+                }}
+                className="border-2 border-dashed border-indigo-200 hover:border-indigo-400 bg-indigo-50/30 rounded-xl p-8 text-center cursor-pointer transition-colors"
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept="image/png,image/jpeg,image/webp,application/pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleFilesSelected(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <div className="w-12 h-12 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center mx-auto mb-3">
+                  <Upload className="w-6 h-6" />
+                </div>
+                <div className="text-sm font-semibold text-slate-900">
+                  Drop or Select Multiple Transport Documents (Images &amp; PDFs)
+                </div>
+                <p className="text-xs text-slate-500 mt-1">
+                  Up to 8 files per batch (PNG, JPEG, WebP, PDF · max 4 MB each). Multi-slip photos and multi-page PDFs are automatically split into separate records.
+                </p>
+              </div>
+
+              {files.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-700">
+                      Selected Documents ({files.length}/8)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setFiles([])}
+                      className="text-xs text-slate-500 hover:text-red-700 cursor-pointer"
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {files.map((f) => (
+                      <div
+                        key={f.id}
+                        className="relative group rounded-lg border border-slate-200 bg-slate-50 overflow-hidden"
+                      >
+                        <div className="h-24 flex items-center justify-center bg-white border-b border-slate-200 overflow-hidden">
+                          {f.mimeType.startsWith('image/') ? (
+                            <img
+                              src={f.dataUrl}
+                              alt={f.fileName}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center gap-1 text-rose-600">
+                              <FileText className="w-7 h-7" />
+                              <span className="text-[10px] font-semibold">PDF</span>
+                            </div>
+                          )}
+                        </div>
+                        <div className="p-2 flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-medium text-slate-700 truncate" title={f.fileName}>
+                            {f.fileName}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setFiles((prev) => prev.filter((x) => x.id !== f.id))}
+                            className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                            title="Remove file"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={scanning || files.length === 0}
+                  onClick={() => void handleRunOcr()}
+                  className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {scanning ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Extracting &amp; Matching Masters...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ScanLine className="w-4 h-4" />
+                      <span>Run AI OCR on {files.length || 0} Document{files.length === 1 ? '' : 's'}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : (
+            /* Step 2: Review Extracted Records + Auto-Matched Masters + Unreadable Confirmation */
+            <div className="space-y-4">
+              {/* Multi-record switcher */}
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-slate-800">
+                    Extracted Records ({records.length}):
+                  </span>
+                  {records.map((rec, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => {
+                        setActiveIdx(idx);
+                        setError(null);
+                      }}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors cursor-pointer inline-flex items-center gap-1 ${
+                        idx === activeIdx
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : appliedSet.has(idx)
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : rec.needsConfirmation
+                          ? 'bg-amber-50 text-amber-800 border-amber-300'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>#{idx + 1}</span>
+                      {appliedSet.has(idx) ? (
+                        <CheckCircle2 className="w-3 h-3" />
+                      ) : rec.needsConfirmation ? (
+                        <AlertTriangle className="w-3 h-3" />
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={resetAll}
+                    className="text-xs font-medium text-indigo-700 hover:underline cursor-pointer"
+                  >
+                    Scan New Files
+                  </button>
+                </div>
+              </div>
+
+              {activeRecord && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                  {/* Left: Source Document Preview + Auto-Matched Masters */}
+                  <div className="lg:col-span-5 space-y-3">
+                    <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50">
+                      <div className="px-3 py-2 border-b border-slate-200 bg-white flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-800 truncate flex items-center gap-1.5">
+                          <FileImage className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          <span className="truncate">{activeRecord.sourceFileName}</span>
+                        </span>
+                        <span className="text-[11px] text-slate-500 shrink-0">
+                          Record {activeIdx + 1}/{records.length}
+                        </span>
+                      </div>
+                      <div className="h-56 bg-slate-100 flex items-center justify-center overflow-hidden">
+                        {activeFile?.mimeType.startsWith('image/') ? (
+                          <img
+                            src={activeFile.dataUrl}
+                            alt={activeFile.fileName}
+                            className="w-full h-full object-contain"
+                          />
+                        ) : (
+                          <div className="text-center p-4 text-slate-600">
+                            <FileText className="w-10 h-10 mx-auto text-rose-600 mb-2" />
+                            <div className="text-xs font-semibold">{activeRecord.sourceFileName}</div>
+                            <div className="text-[11px] text-slate-500 mt-1">PDF Document Extracted</div>
+                          </div>
+                        )}
+                      </div>
+                      <div className="px-3 py-2 bg-white border-t border-slate-200 text-xs text-slate-600">
+                        {activeRecord.summary}
+                      </div>
+                    </div>
+
+                    {/* Auto-Matched Company Masters */}
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 space-y-2">
+                      <div className="text-xs font-semibold text-emerald-900 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        <span>Auto-Matched Master Records</span>
+                      </div>
+                      {Object.keys(activeRecord.matchedMasters || {}).length === 0 ? (
+                        <div className="text-[11px] text-slate-600">
+                          No existing master matched automatically — extracted text will be filled directly so you can select or add masters.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {Object.entries(activeRecord.matchedMasters).map(([k, m]) => (
+                            <div
+                              key={k}
+                              className="flex items-center justify-between gap-2 text-[11px] bg-white px-2.5 py-1.5 rounded border border-emerald-200/80"
+                            >
+                              <div className="min-w-0">
+                                <span className="capitalize font-semibold text-slate-700">{k}: </span>
+                                <span className="font-semibold text-emerald-800">{m.label}</span>
+                                {m.rawExtracted && m.rawExtracted !== m.label && (
+                                  <span className="text-slate-400"> (from &ldquo;{m.rawExtracted}&rdquo;)</span>
+                                )}
+                              </div>
+                              <span className="font-mono text-[10px] font-semibold text-emerald-700 shrink-0">
+                                {m.matchType === 'exact' ? '100% Exact' : `${Math.round(m.score * 100)}% Similar`}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Right: Extracted Editable Fields + Unreadable Confirmation */}
+                  <div className="lg:col-span-7 space-y-3">
+                    {activeRecord.needsConfirmation && (
+                      <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 space-y-1.5">
+                        <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                          <span>Confirmation Required — Unreadable or Uncertain Data Detected</span>
+                        </div>
+                        <p className="text-[11px] text-amber-800">
+                          Fields highlighted in amber below could not be read clearly from the document. Please verify or type the correct values manually before applying to the form.
+                        </p>
+                        {activeRecord.warnings.length > 0 && (
+                          <ul className="list-disc pl-4 text-[11px] text-amber-900 space-y-0.5">
+                            {activeRecord.warnings.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {specs.map((sp) => {
+                        const val = activeRecord.fields[sp.key] ?? '';
+                        const conf = activeRecord.fieldConfidence[sp.key];
+                        const isFlagged =
+                          activeRecord.unreadableFields.includes(sp.key) ||
+                          conf === 'unreadable' ||
+                          conf === 'low';
+                        return (
+                          <div
+                            key={sp.key}
+                            className={`p-2 rounded-lg border ${
+                              isFlagged
+                                ? 'bg-amber-50/70 border-amber-300'
+                                : 'bg-white border-slate-200'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1 mb-1">
+                              <label className="text-[11px] font-semibold text-slate-700">
+                                {sp.label}
+                              </label>
+                              {isFlagged ? (
+                                <span className="text-[10px] font-semibold text-amber-800">
+                                  Verify / Enter
+                                </span>
+                              ) : conf === 'high' ? (
+                                <span className="text-[10px] text-emerald-700 font-medium">Clear</span>
+                              ) : null}
+                            </div>
+                            <input
+                              type={sp.type || 'text'}
+                              step={sp.type === 'number' ? 'any' : undefined}
+                              value={val}
+                              onChange={(e) => updateField(sp.key, e.target.value)}
+                              placeholder={isFlagged ? 'Enter manually...' : ''}
+                              className={`w-full px-2.5 py-1.5 text-xs rounded border bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600 ${
+                                isFlagged ? 'border-amber-400' : 'border-slate-300'
+                              }`}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Purchase Bill Multi-Line Items Preview/Edit */}
+                    {module === 'purchase_bill' && Array.isArray(activeRecord.fields.items) && (
+                      <div className="rounded-lg border border-slate-200 overflow-hidden">
+                        <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
+                          Extracted Line Items ({activeRecord.fields.items.length})
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-xs text-left">
+                            <thead className="bg-slate-50/60 border-b border-slate-200 text-[11px] text-slate-600">
+                              <tr>
+                                <th className="py-1.5 px-2">Item</th>
+                                <th className="py-1.5 px-2 w-20">HSN</th>
+                                <th className="py-1.5 px-2 w-16 text-right">Qty</th>
+                                <th className="py-1.5 px-2 w-24 text-right">Rate (₹)</th>
+                                <th className="py-1.5 px-2 w-16 text-right">GST %</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {activeRecord.fields.items.map((it: any, idx: number) => (
+                                <tr key={idx}>
+                                  <td className="p-1">
+                                    <input
+                                      value={it.itemDescription || ''}
+                                      onChange={(e) =>
+                                        updatePurchaseItem(idx, { itemDescription: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1 text-xs border border-slate-300 rounded"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      value={it.hsnCode || ''}
+                                      onChange={(e) =>
+                                        updatePurchaseItem(idx, { hsnCode: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1 text-xs font-mono border border-slate-300 rounded"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      value={it.quantity ?? 1}
+                                      onChange={(e) =>
+                                        updatePurchaseItem(idx, { quantity: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      value={it.rate ?? 0}
+                                      onChange={(e) =>
+                                        updatePurchaseItem(idx, { rate: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded"
+                                    />
+                                  </td>
+                                  <td className="p-1">
+                                    <input
+                                      type="number"
+                                      step="any"
+                                      value={it.gstRate ?? 18}
+                                      onChange={(e) =>
+                                        updatePurchaseItem(idx, { gstRate: e.target.value })
+                                      }
+                                      className="w-full px-2 py-1 text-xs font-mono text-right border border-slate-300 rounded"
+                                    />
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Explicit confirmation checkbox when unreadable fields exist */}
+                    {activeRecord.needsConfirmation && (
+                      <label className="flex items-center gap-2 p-2.5 rounded-lg border border-amber-300 bg-amber-50/50 text-xs font-medium text-amber-950 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(confirmedMap[activeIdx])}
+                          onChange={(e) =>
+                            setConfirmedMap((prev) => ({ ...prev, [activeIdx]: e.target.checked }))
+                          }
+                          className="w-4 h-4 accent-indigo-600"
+                        />
+                        <span>
+                          I have verified or manually entered the highlighted unreadable fields for Record #{activeIdx + 1}.
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer actions when reviewing records */}
+        {records.length > 0 && activeRecord && (
+          <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5">
+              {records.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    disabled={activeIdx === 0}
+                    onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 bg-white text-slate-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>Prev</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={activeIdx >= records.length - 1}
+                    onClick={() => setActiveIdx((i) => Math.min(records.length - 1, i + 1))}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 bg-white text-slate-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <span>Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => handleApplyCurrent(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>
+                  {activeRecord.needsConfirmation ? 'Confirm & Fill Form' : 'Apply to Form'}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

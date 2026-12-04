@@ -1,0 +1,6 @@
+{
+  "name": "VahanLedger — Transport Management ERP",
+  "description": "Multi-tenant Indian Transport Management ERP for fleet operations, LR & loading, unloading & shortage tracking, diesel, expenses, billing, accounting, and AI business intelligence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
