@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Building2,
   Camera,
   CheckCircle2,
   Download,
   FileText,
   Landmark,
+  MapPin,
   Pencil,
+  Phone,
   Plus,
   Printer,
   ReceiptIndianRupee,
@@ -14,7 +17,16 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, formatINRDecimals } from '../lib/api';
+import { useFormConfig } from '../context/FormConfigContext';
+import {
+  apiRequest,
+  CsvColumnDef,
+  exportStructuredCsv,
+  formatCustomFieldCellValue,
+  formatINR,
+  formatINRDecimals,
+  getCustomFieldCsvValue,
+} from '../lib/api';
 import { SearchableSelect } from './SearchableSelect';
 import {
   AiOcrButton,
@@ -22,8 +34,27 @@ import {
   OcrExtractedRecord,
   OcrSourceFilePayload,
 } from './AiOcrScannerModal';
+import { CompanyBrandingAssets, getCompanyBranding } from '../lib/branding';
+import { resolveBillingCustomerFromConsignor } from '../lib/master-matcher';
+import { DynamicFieldsGrid } from './DynamicFieldsGrid';
+import { DynamicPrintDocument } from './DynamicPrintDocument';
+import { ListColumnCustomizer } from './ListColumnCustomizer';
+import { downloadDynamicModulePdf } from '../lib/loading-pdf';
+import { QuickAddMasterKind, QuickAddMasterModal } from './QuickAddMasterModal';
+
+type AcctQuickAddTarget =
+  | { kind: 'customer'; field: 'billCustomerId'; searchText?: string }
+  | { kind: 'supplier'; field: 'pbSupplierId' | 'paymentSupplierId'; searchText?: string }
+  | { kind: 'vehicle'; field: 'pbVehicleId'; searchText?: string }
+  | {
+      kind: 'account';
+      field: 'pbExpenseAcctId' | 'drAccountId' | 'crAccountId' | 'selectedAccountId';
+      defaultGroup?: 'Asset' | 'Liability' | 'Equity' | 'Income' | 'Expense';
+      searchText?: string;
+    };
 
 type AcctTab =
+  | 'invoices'
   | 'purchase'
   | 'vouchers'
   | 'daybook'
@@ -43,6 +74,7 @@ interface AccountRow {
   openingBalance: number;
   openingSide: string;
   isSystem: boolean;
+  customFields?: Record<string, unknown> | null;
 }
 
 interface VoucherRow {
@@ -59,6 +91,7 @@ interface VoucherRow {
   totalCredit: number;
   bankReconciled: boolean;
   bankClearDate: string | null;
+  customFields?: Record<string, unknown> | null;
 }
 
 interface VoucherLineRow {
@@ -94,6 +127,7 @@ interface PurchaseBillRow {
   paymentStatus: string;
   attachmentDocId: number | null;
   remarks: string | null;
+  customFields?: Record<string, unknown> | null;
 }
 
 interface PurchaseBillItemRow {
@@ -142,6 +176,44 @@ interface AccountingWorkspace {
   purchaseBillPayments: PurchaseBillPaymentRow[];
   suppliers: SupplierMini[];
   vehicles: VehicleMini[];
+  customers?: Array<{
+    id: number;
+    customerName: string;
+    companyName?: string | null;
+    gstin: string | null;
+    address: string | null;
+    billingAddress: string | null;
+    mobile: string | null;
+    state: string | null;
+    customFields?: Record<string, unknown> | null;
+  }>;
+  parties?: Array<{
+    id: number;
+    name: string;
+    partyType: string;
+    gstin: string | null;
+    linkedCustomerId: number | null;
+    city: string | null;
+    mobile: string | null;
+  }>;
+  lrs?: Array<{
+    id: number;
+    lrNumber: string;
+    lrDate: string;
+    customerId: number;
+    consignorId?: number | null;
+    consigneeId?: number | null;
+    vehicleId: number;
+    loadingStation: string;
+    destinationStation: string;
+    productName: string;
+    netWeight: string | number;
+    freightRate: string | number;
+    totalFreight: string | number;
+    gstRate: string | number;
+    gstAmount: string | number;
+    billingStatus: string;
+  }>;
   taxSummary: {
     outputCgst: number;
     outputSgst: number;
@@ -204,6 +276,11 @@ function formatDateIN(dateStr: string | null | undefined) {
 
 export function AccountingView() {
   const { erp, hasPermission } = useAuth();
+  const { getModuleConfig, getListColumns } = useFormConfig();
+  const billingTemplate = getModuleConfig('billing');
+  const purchaseTemplate = getModuleConfig('purchase_bill');
+  const voucherTemplate = getModuleConfig('voucher_entry');
+  const coaTemplate = getModuleConfig('chart_of_accounts');
   const canWrite = hasPermission('finance.write');
 
   const [ws, setWs] = useState<AccountingWorkspace | null>(null);
@@ -223,6 +300,7 @@ export function AccountingView() {
   const [crAccountId, setCrAccountId] = useState('');
   const [vAmount, setVAmount] = useState('');
   const [paymentSupplierId, setPaymentSupplierId] = useState('');
+  const [voucherCustomFields, setVoucherCustomFields] = useState<Record<string, unknown>>({});
   const [billAllocMap, setBillAllocMap] = useState<
     Record<number, { selected: boolean; amount: string }>
   >({});
@@ -243,6 +321,7 @@ export function AccountingView() {
   const [pbAttachDocId, setPbAttachDocId] = useState<number | null>(null);
   const [pbAttachFileName, setPbAttachFileName] = useState('');
   const [pbRemarks, setPbRemarks] = useState('');
+  const [pbCustomFields, setPbCustomFields] = useState<Record<string, unknown>>({});
   const [pbItems, setPbItems] = useState<DraftPurchaseItem[]>([
     {
       itemDescription: 'Radial Tubeless Tyres / Spares',
@@ -260,6 +339,7 @@ export function AccountingView() {
   const [showNewAccountModal, setShowNewAccountModal] = useState(false);
   const [editingAccountId, setEditingAccountId] = useState<number | null>(null);
   const [editingAccountIsSystem, setEditingAccountIsSystem] = useState(false);
+  const [acctCustomFields, setAcctCustomFields] = useState<Record<string, unknown>>({});
   const [newAcct, setNewAcct] = useState({
     code: '',
     accountName: '',
@@ -280,6 +360,71 @@ export function AccountingView() {
   const [selectedPurchaseBill, setSelectedPurchaseBill] = useState<PurchaseBillRow | null>(null);
   const [selectedVoucher, setSelectedVoucher] = useState<VoucherRow | null>(null);
   const [previewDoc, setPreviewDoc] = useState<{ fileName: string; mimeType: string; dataUrl: string } | null>(null);
+  const [selectedInvoice, setSelectedInvoice] = useState<{
+    invoiceNo: string;
+    invoiceDate: string;
+    customer: {
+      id: number;
+      customerName: string;
+      gstin: string | null;
+      billingAddress: string | null;
+      state: string | null;
+    };
+    lrs: Array<{
+      id: number;
+      lrNumber: string;
+      lrDate: string;
+      vehicleId: number;
+      loadingStation: string;
+      destinationStation: string;
+      productName: string;
+      netWeight: string | number;
+      freightRate: string | number;
+      totalFreight: string | number;
+      gstRate: string | number;
+      gstAmount: string | number;
+    }>;
+  } | null>(null);
+  const [invoiceCustomerFilter, setInvoiceCustomerFilter] = useState('');
+  const [selectedBillLrId, setSelectedBillLrId] = useState('');
+  const [billCustomerId, setBillCustomerId] = useState('');
+  const [billCustomFields, setBillCustomFields] = useState<Record<string, unknown>>({});
+  const [billAutoNote, setBillAutoNote] = useState<string | null>(null);
+  const [invoicePrintLayoutMode, setInvoicePrintLayoutMode] = useState<'gst_invoice' | 'configured_sheet'>('gst_invoice');
+  const [branding, setBranding] = useState<CompanyBrandingAssets>({});
+  const [quickAddTarget, setQuickAddTarget] = useState<AcctQuickAddTarget | null>(null);
+  const canQuickAddMaster = hasPermission('masters.write');
+  const canQuickAddAccount = hasPermission('finance.write');
+
+  useEffect(() => {
+    if (erp?.activeCompany.id) {
+      setBranding(getCompanyBranding(erp.activeCompany.id));
+    }
+    const onBrandingChange = () => {
+      if (erp?.activeCompany.id) {
+        setBranding(getCompanyBranding(erp.activeCompany.id));
+      }
+    };
+    window.addEventListener('company_branding_updated', onBrandingChange);
+    return () => window.removeEventListener('company_branding_updated', onBrandingChange);
+  }, [erp?.activeCompany.id]);
+
+  const openInvoiceForCustomer = (cust: any, custLrs: any[]) => {
+    if (!erp) return;
+    const invNo = `${erp.activeCompany.invoicePrefix}${erp.activeCompany.invoiceNextNumber}`;
+    setSelectedInvoice({
+      invoiceNo: invNo,
+      invoiceDate: todayIso(),
+      customer: {
+        id: cust.id,
+        customerName: cust.customerName,
+        gstin: cust.gstin || null,
+        billingAddress: cust.billingAddress || cust.address || null,
+        state: cust.state || null,
+      },
+      lrs: custLrs,
+    });
+  };
 
   const loadWorkspace = useCallback(async () => {
     try {
@@ -307,6 +452,62 @@ export function AccountingView() {
   const purchaseBillPayments = ws?.purchaseBillPayments || [];
   const suppliers = ws?.suppliers || [];
   const vehicles = ws?.vehicles || [];
+  const customers = ws?.customers || [];
+  const parties = ws?.parties || [];
+  const lrs = ws?.lrs || [];
+
+  const partyNameById = useMemo(() => new Map(parties.map((p) => [p.id, p.name])), [parties]);
+
+  const invoiceCustomerOptions = useMemo(
+    () =>
+      customers.map((c) => ({
+        value: String(c.id),
+        label: c.customerName,
+        subLabel: `${c.gstin || c.mobile || 'Customer Master'}`,
+      })),
+    [customers]
+  );
+
+  const invoiceLrOptions = useMemo(
+    () =>
+      lrs.map((lr) => {
+        const consName = lr.consignorId ? partyNameById.get(lr.consignorId) : null;
+        return {
+          value: String(lr.id),
+          label: `${lr.lrNumber} · ${consName || 'Consignor N/A'}`,
+          subLabel: `${lr.lrDate} · ${lr.loadingStation} → ${lr.destinationStation} · ₹${Number(lr.totalFreight || 0).toLocaleString('en-IN')}`,
+        };
+      }),
+    [lrs, partyNameById]
+  );
+
+  const handleSelectBillLr = (lrIdStr: string) => {
+    setSelectedBillLrId(lrIdStr);
+    const chosenLr = lrs.find((l) => String(l.id) === lrIdStr);
+    if (!chosenLr) {
+      setBillAutoNote(null);
+      return;
+    }
+    const consignorParty = chosenLr.consignorId
+      ? parties.find((p) => p.id === chosenLr.consignorId)
+      : undefined;
+    const { customer: matchedCust, reason } = resolveBillingCustomerFromConsignor(consignorParty, customers);
+
+    if (matchedCust) {
+      setBillCustomerId(String(matchedCust.id));
+      setBillAutoNote(`Auto-selected Billing Customer from Consignor "${consignorParty?.name}": ${reason}`);
+    } else if (chosenLr.customerId) {
+      setBillCustomerId(String(chosenLr.customerId));
+      setBillAutoNote(
+        consignorParty
+          ? `Consignor "${consignorParty.name}" not directly matched in Customer Master; defaulted to LR Customer (override allowed).`
+          : 'Defaulted to Customer on LR (no Consignor linked on LR).'
+      );
+    } else {
+      setBillCustomerId('');
+      setBillAutoNote('Select a Billing Customer manually from Customer Master.');
+    }
+  };
 
   const vendorPayableAccount = useMemo(
     () => accounts.find((a) => a.code === '2002') || accounts.find((a) => a.code === '2001'),
@@ -477,6 +678,103 @@ export function AccountingView() {
     }
   };
 
+  const handleQuickAddCreated = (created: any) => {
+    if (!quickAddTarget || !created) return;
+    if (quickAddTarget.kind === 'customer') {
+      const nextCust = {
+        id: created.id,
+        customerName: created.customerName,
+        companyName: created.companyName || null,
+        gstin: created.gstin || null,
+        address: created.address || null,
+        billingAddress: created.billingAddress || null,
+        mobile: created.mobile || null,
+        state: created.state || null,
+      };
+      setWs((prev) =>
+        prev
+          ? {
+              ...prev,
+              customers: [
+                nextCust,
+                ...(prev.customers || []).filter((c) => c.id !== nextCust.id),
+              ],
+            }
+          : prev
+      );
+      setBillCustomerId(String(created.id));
+      setBillAutoNote(`Selected newly added Billing Customer "${created.customerName}".`);
+    } else if (quickAddTarget.kind === 'supplier') {
+      const nextSup: SupplierMini = {
+        id: created.id,
+        supplierName: created.supplierName,
+        supplierType: created.supplierType,
+        gstin: created.gstin || null,
+        mobile: created.mobile,
+      };
+      setWs((prev) =>
+        prev
+          ? {
+              ...prev,
+              suppliers: [nextSup, ...prev.suppliers.filter((s) => s.id !== nextSup.id)],
+            }
+          : prev
+      );
+      const nextId = String(created.id);
+      if (quickAddTarget.field === 'pbSupplierId') {
+        setPbSupplierId(nextId);
+        const compState = (erp?.activeCompany.gstin || '').slice(0, 2);
+        const supState = (nextSup.gstin || '').slice(0, 2);
+        if (compState && supState) {
+          setPbGstMode(compState === supState ? 'CGST_SGST' : 'IGST');
+        }
+      } else {
+        setPaymentSupplierId(nextId);
+        setBillAllocMap({});
+      }
+    } else if (quickAddTarget.kind === 'vehicle') {
+      const nextVeh: VehicleMini = {
+        id: created.id,
+        registrationNumber: created.registrationNumber,
+        vehicleType: created.vehicleType,
+        ownershipType: created.ownershipType,
+      };
+      setWs((prev) =>
+        prev
+          ? {
+              ...prev,
+              vehicles: [nextVeh, ...prev.vehicles.filter((v) => v.id !== nextVeh.id)],
+            }
+          : prev
+      );
+      setPbVehicleId(String(created.id));
+    } else if (quickAddTarget.kind === 'account') {
+      const nextAcct: AccountRow = {
+        id: created.id,
+        code: created.code,
+        accountName: created.accountName,
+        accountGroup: created.accountGroup,
+        subType: created.subType,
+        openingBalance: Number(created.openingBalance) || 0,
+        openingSide: created.openingSide || 'Dr',
+        isSystem: Boolean(created.isSystem),
+      };
+      setWs((prev) =>
+        prev
+          ? {
+              ...prev,
+              accounts: [...prev.accounts.filter((a) => a.id !== nextAcct.id), nextAcct],
+            }
+          : prev
+      );
+      const nextId = String(created.id);
+      if (quickAddTarget.field === 'pbExpenseAcctId') setPbExpenseAcctId(nextId);
+      else if (quickAddTarget.field === 'drAccountId') setDrAccountId(nextId);
+      else if (quickAddTarget.field === 'crAccountId') setCrAccountId(nextId);
+      else if (quickAddTarget.field === 'selectedAccountId') setSelectedAccountId(nextId);
+    }
+  };
+
   const handleUploadBillScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -536,6 +834,7 @@ export function AccountingView() {
     setPbAttachDocId(pb.attachmentDocId);
     setPbAttachFileName(pb.attachmentDocId ? `Attached Doc #${pb.attachmentDocId}` : '');
     setPbRemarks(pb.remarks || '');
+    setPbCustomFields(pb.customFields || {});
     const items = purchaseBillItems
       .filter((it) => it.purchaseBillId === pb.id)
       .map((it) => ({
@@ -558,6 +857,7 @@ export function AccountingView() {
     setEditingPbId(null);
     setPbVendorBillNo('');
     setPbRemarks('');
+    setPbCustomFields({});
     setPbAttachDocId(null);
     setPbAttachFileName('');
     setPbOtherCharges('0');
@@ -658,6 +958,7 @@ export function AccountingView() {
         otherCharges: Number(pbOtherCharges) || 0,
         attachmentDocId: pbAttachDocId,
         remarks: pbRemarks,
+        customFields: pbCustomFields,
         items: pbItems.map((it) => ({
           itemDescription: it.itemDescription,
           hsnCode: it.hsnCode,
@@ -723,6 +1024,7 @@ export function AccountingView() {
     setCrAccountId(crLine ? String(crLine.accountId) : '');
     setVAmount(String(v.totalDebit));
     setPaymentSupplierId(v.supplierId ? String(v.supplierId) : '');
+    setVoucherCustomFields(v.customFields || {});
     setBillAllocMap({});
     setFeedback({ type: 'ok', msg: `Editing Voucher ${v.voucherNumber}. Update Debit/Credit details and save.` });
   };
@@ -770,6 +1072,7 @@ export function AccountingView() {
             referenceNo: vRef,
             chequeNo: vChequeNo,
             narration: vNarration,
+            customFields: voucherCustomFields,
             lines: [
               { accountId: Number(drAccountId), debit: amt, credit: 0, lineNote: vNarration },
               { accountId: Number(crAccountId), debit: 0, credit: amt, lineNote: vNarration },
@@ -784,6 +1087,7 @@ export function AccountingView() {
       setVRef('');
       setVChequeNo('');
       setVNarration('');
+      setVoucherCustomFields({});
       setBillAllocMap({});
       setFeedback({
         type: 'ok',
@@ -821,6 +1125,7 @@ export function AccountingView() {
   const openEditAccountModal = (acc: AccountRow) => {
     setEditingAccountId(acc.id);
     setEditingAccountIsSystem(acc.isSystem);
+    setAcctCustomFields(acc.customFields || {});
     setNewAcct({
       code: acc.code,
       accountName: acc.accountName,
@@ -844,12 +1149,14 @@ export function AccountingView() {
           body: {
             ...newAcct,
             openingBalance: Number(newAcct.openingBalance) || 0,
+            customFields: acctCustomFields,
           },
         }
       );
       setShowNewAccountModal(false);
       setEditingAccountId(null);
       setEditingAccountIsSystem(false);
+      setAcctCustomFields({});
       setNewAcct({
         code: '',
         accountName: '',
@@ -939,6 +1246,275 @@ export function AccountingView() {
     })
     .slice(0, 200);
 
+  const visibleBillingCols = useMemo(
+    () => getListColumns('billing').filter((c) => c.visible),
+    [getListColumns]
+  );
+  const visiblePurchaseCols = useMemo(
+    () => getListColumns('purchase_bill').filter((c) => c.visible),
+    [getListColumns]
+  );
+  const visibleDaybookCols = useMemo(
+    () => getListColumns('voucher_entry').filter((c) => c.visible),
+    [getListColumns]
+  );
+  const visibleCoaCols = useMemo(
+    () => getListColumns('chart_of_accounts').filter((c) => c.visible),
+    [getListColumns]
+  );
+
+  const filteredBillingCustomers = useMemo(() => {
+    const q = invoiceCustomerFilter.trim().toLowerCase();
+    if (!q) return customers;
+    return customers.filter(
+      (c) =>
+        c.customerName.toLowerCase().includes(q) ||
+        (c.gstin && c.gstin.toLowerCase().includes(q))
+    );
+  }, [customers, invoiceCustomerFilter]);
+
+  const handleExportBillingCsv = () => {
+    type BillingSummaryRow = {
+      customerName: string;
+      billingAddress: string;
+      gstin: string;
+      tripCount: number;
+      taxableFreight: number;
+      gstAmount: number;
+      totalValue: number;
+      mobile: string;
+      customFields?: Record<string, unknown> | null;
+    };
+    const summaryRows: BillingSummaryRow[] = filteredBillingCustomers.map((c) => {
+      const custLrs = lrs.filter((l) => l.customerId === c.id);
+      const freightSum = custLrs.reduce((s, l) => s + Number(l.totalFreight || 0), 0);
+      const gstSum = custLrs.reduce((s, l) => s + Number(l.gstAmount || 0), 0);
+      return {
+        customerName: c.customerName,
+        billingAddress: c.billingAddress || c.address || '',
+        gstin: c.gstin || 'Unregistered',
+        tripCount: custLrs.length,
+        taxableFreight: Math.round(freightSum * 100) / 100,
+        gstAmount: Math.round(gstSum * 100) / 100,
+        totalValue: Math.round((freightSum + gstSum) * 100) / 100,
+        mobile: c.mobile || '',
+        customFields: c.customFields || null,
+      };
+    });
+    const cols: CsvColumnDef<BillingSummaryRow>[] = [];
+    for (const c of visibleBillingCols) {
+      switch (c.key) {
+        case 'customerName':
+          cols.push({ label: c.label || 'Customer / Consignor', value: (r) => r.customerName });
+          cols.push({ label: 'Billing Address', value: (r) => r.billingAddress });
+          break;
+        case 'gstin':
+          cols.push({ label: c.label || 'Customer GSTIN', value: (r) => r.gstin });
+          break;
+        case 'tripCount':
+          cols.push({ label: c.label || 'Trip / LR Count', value: (r) => r.tripCount });
+          break;
+        case 'taxableFreight':
+          cols.push({ label: 'Taxable Freight (Rs)', value: (r) => r.taxableFreight.toFixed(2) });
+          break;
+        case 'gstAmount':
+          cols.push({ label: 'GST Amount (Rs)', value: (r) => r.gstAmount.toFixed(2) });
+          break;
+        case 'totalValue':
+          cols.push({ label: 'Total Invoice Value (Rs)', value: (r) => r.totalValue.toFixed(2) });
+          break;
+        case 'contact':
+          cols.push({ label: c.label || 'Mobile / Contact', value: (r) => r.mobile });
+          break;
+        default:
+          if (c.isCustom || c.key.startsWith('cf_')) {
+            cols.push({
+              key: c.key,
+              label: c.label,
+              value: (r) => getCustomFieldCsvValue(r.customFields, c.key),
+            });
+          }
+          break;
+      }
+    }
+    exportStructuredCsv('freight_billing_summary', summaryRows, cols);
+  };
+
+  const handleExportPurchaseCsv = () => {
+    const supById = new Map(suppliers.map((s) => [s.id, s.supplierName]));
+    const vehById = new Map(vehicles.map((v) => [v.id, v.registrationNumber]));
+    const acctById = new Map(accounts.map((a) => [a.id, `${a.code} - ${a.accountName}`]));
+    const cols: CsvColumnDef<PurchaseBillRow>[] = [];
+    for (const c of visiblePurchaseCols) {
+      switch (c.key) {
+        case 'billNumber':
+          cols.push({ label: c.label || 'Bill No.', value: (pb) => pb.billNumber });
+          break;
+        case 'billDate':
+          cols.push({ label: c.label || 'Bill Date', value: (pb) => pb.billDate });
+          break;
+        case 'supplier':
+          cols.push({ label: c.label || 'Supplier / Vendor', value: (pb) => supById.get(pb.supplierId) || '' });
+          break;
+        case 'vendorInvVehicle':
+          cols.push({ label: 'Vendor Invoice No.', value: (pb) => pb.vendorBillNo });
+          cols.push({ label: 'Vehicle No.', value: (pb) => (pb.vehicleId ? vehById.get(pb.vehicleId) || '' : '') });
+          break;
+        case 'expenseAccount':
+          cols.push({ label: c.label || 'Expense Ledger', value: (pb) => acctById.get(pb.expenseAccountId) || '' });
+          break;
+        case 'netPayable':
+          cols.push({ label: 'Net Payable (Rs)', value: (pb) => pb.netPayable.toFixed(2) });
+          break;
+        case 'paidAmount':
+          cols.push({ label: 'Paid Amount (Rs)', value: (pb) => pb.paidAmount.toFixed(2) });
+          break;
+        case 'balanceDue':
+          cols.push({
+            label: 'Balance Due (Rs)',
+            value: (pb) => Math.max(0, pb.netPayable - pb.paidAmount).toFixed(2),
+          });
+          break;
+        case 'paymentStatus':
+          cols.push({ label: c.label || 'Status', value: (pb) => pb.paymentStatus });
+          break;
+        default:
+          if (c.isCustom || c.key.startsWith('cf_')) {
+            cols.push({
+              key: c.key,
+              label: c.label,
+              value: (pb) => getCustomFieldCsvValue(pb.customFields, c.key),
+            });
+          }
+          break;
+      }
+    }
+    exportStructuredCsv('purchase_bills_register', filteredPurchaseBills, cols);
+  };
+
+  const handleExportDaybookCsv = () => {
+    const supById = new Map(suppliers.map((s) => [s.id, s.supplierName]));
+    const custById = new Map(customers.map((c) => [c.id, c.customerName]));
+    const cols: CsvColumnDef<VoucherRow>[] = [];
+    for (const c of visibleDaybookCols) {
+      switch (c.key) {
+        case 'voucherDate':
+          cols.push({ label: c.label || 'Voucher Date', value: (v) => v.voucherDate });
+          break;
+        case 'voucherNumber':
+          cols.push({ label: c.label || 'Voucher No.', value: (v) => v.voucherNumber });
+          break;
+        case 'voucherType':
+          cols.push({ label: c.label || 'Voucher Type', value: (v) => v.voucherType });
+          break;
+        case 'chequeRef':
+          cols.push({ label: 'Cheque No.', value: (v) => v.chequeNo || '' });
+          cols.push({ label: 'Reference / UTR', value: (v) => v.referenceNo || '' });
+          break;
+        case 'party':
+          cols.push({
+            label: c.label || 'Linked Party',
+            value: (v) =>
+              (v.supplierId ? supById.get(v.supplierId) : '') ||
+              (v.customerId ? custById.get(v.customerId) : '') ||
+              '',
+          });
+          break;
+        case 'narration':
+          cols.push({ label: c.label || 'Narration', value: (v) => v.narration });
+          break;
+        case 'totalDebit':
+          cols.push({ label: 'Debit (Rs)', value: (v) => v.totalDebit.toFixed(2) });
+          break;
+        case 'totalCredit':
+          cols.push({ label: 'Credit (Rs)', value: (v) => v.totalCredit.toFixed(2) });
+          break;
+        default:
+          if (c.isCustom || c.key.startsWith('cf_')) {
+            cols.push({
+              key: c.key,
+              label: c.label,
+              value: (v) => getCustomFieldCsvValue(v.customFields, c.key),
+            });
+          }
+          break;
+      }
+    }
+    exportStructuredCsv('accounting_day_book', filteredDaybook, cols);
+  };
+
+  const handleExportLedgerCsv = () => {
+    const accName = accountLedgerRows.acc
+      ? `${accountLedgerRows.acc.code}_${accountLedgerRows.acc.accountName}`.replace(/[^a-zA-Z0-9_-]/g, '_')
+      : 'ledger';
+    const cols: CsvColumnDef<(typeof accountLedgerRows.rows)[number]>[] = [
+      { label: 'Date', value: (r) => r.date },
+      { label: 'Voucher No.', value: (r) => r.voucherNumber },
+      { label: 'Particulars / Narration', value: (r) => r.narration },
+      { label: 'Debit (Rs)', value: (r) => r.debit.toFixed(2) },
+      { label: 'Credit (Rs)', value: (r) => r.credit.toFixed(2) },
+      { label: 'Running Balance (Rs)', value: (r) => r.running.toFixed(2) },
+    ];
+    exportStructuredCsv(`ledger_${accName}`, accountLedgerRows.rows, cols);
+  };
+
+  const handleExportTrialBalanceCsv = () => {
+    const accById = new Map(accounts.map((a) => [a.id, a]));
+    type TrialRow = AccountingWorkspace['statements']['trialBalance'][number] & {
+      customFields?: Record<string, unknown> | null;
+    };
+    const rows: TrialRow[] = (ws?.statements.trialBalance || []).map((r) => ({
+      ...r,
+      customFields: accById.get(r.id)?.customFields || null,
+    }));
+    const cols: CsvColumnDef<TrialRow>[] = [];
+    for (const c of visibleCoaCols) {
+      switch (c.key) {
+        case 'code':
+          cols.push({ label: c.label || 'Code', value: (r) => r.code });
+          break;
+        case 'accountName':
+          cols.push({ label: c.label || 'Account Name', value: (r) => r.accountName });
+          break;
+        case 'accountGroup':
+          cols.push({ label: c.label || 'Account Group', value: (r) => r.accountGroup });
+          break;
+        case 'subType':
+          cols.push({ label: c.label || 'Sub-Type', value: (r) => r.subType });
+          break;
+        case 'closingDebit':
+          cols.push({ label: 'Closing Debit (Rs)', value: (r) => r.closingDebit.toFixed(2) });
+          break;
+        case 'closingCredit':
+          cols.push({ label: 'Closing Credit (Rs)', value: (r) => r.closingCredit.toFixed(2) });
+          break;
+        default:
+          if (c.isCustom || c.key.startsWith('cf_')) {
+            cols.push({
+              key: c.key,
+              label: c.label,
+              value: (r) => getCustomFieldCsvValue(r.customFields, c.key),
+            });
+          }
+          break;
+      }
+    }
+    exportStructuredCsv('trial_balance', rows, cols);
+  };
+
+  const handleExportBrsCsv = () => {
+    const cols: CsvColumnDef<VoucherRow>[] = [
+      { label: 'Voucher Date', value: (v) => v.voucherDate },
+      { label: 'Voucher No.', value: (v) => v.voucherNumber },
+      { label: 'Cheque / UTR', value: (v) => v.chequeNo || v.referenceNo || '' },
+      { label: 'Narration', value: (v) => v.narration },
+      { label: 'Amount (Rs)', value: (v) => v.totalDebit.toFixed(2) },
+      { label: 'Reconciliation Status', value: (v) => (v.bankReconciled ? 'Cleared' : 'Pending') },
+      { label: 'Bank Clear Date', value: (v) => v.bankClearDate || '' },
+    ];
+    exportStructuredCsv('bank_reconciliation', brsVouchers, cols);
+  };
+
   if (loading && !ws) {
     return (
       <div className="py-12 text-center text-xs text-slate-500">
@@ -970,6 +1546,7 @@ export function AccountingView() {
               onClick={() => {
                 setEditingAccountId(null);
                 setEditingAccountIsSystem(false);
+                setAcctCustomFields({});
                 setNewAcct({
                   code: '',
                   accountName: '',
@@ -1000,6 +1577,7 @@ export function AccountingView() {
       {/* Sub-navigation Tabs */}
       <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
         {[
+          { id: 'invoices', label: 'Freight Tax Invoices' },
           { id: 'purchase', label: `Purchase Bills (${purchaseBills.length})` },
           { id: 'vouchers', label: 'Payment / Receipt / JV / Contra' },
           { id: 'daybook', label: 'Day Book' },
@@ -1035,6 +1613,299 @@ export function AccountingView() {
           <button type="button" onClick={() => setFeedback(null)} className="cursor-pointer">
             <X className="w-4 h-4" />
           </button>
+        </div>
+      )}
+
+      {/* ================= TAB 0: FREIGHT TAX INVOICES & BILLING ================= */}
+      {tab === 'invoices' && (
+        <div className="space-y-5">
+          {/* Company Billing Profile Banner */}
+          <div className="p-4 rounded-xl bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 text-white shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <ReceiptIndianRupee className="w-4 h-4 text-blue-300" />
+                <span className="text-[11px] font-mono text-blue-200 uppercase tracking-wider">
+                  Transport Freight Billing · SAC 9965 (GTA)
+                </span>
+              </div>
+              <h2 className="text-lg font-bold tracking-tight text-white uppercase">
+                {erp?.activeCompany.name}
+              </h2>
+              <div className="text-xs text-slate-300 leading-snug">
+                {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}{erp?.activeCompany.city} {erp?.activeCompany.state} - {erp?.activeCompany.pincode}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300 pt-1 font-mono">
+                <span>GSTIN: <strong className="text-white">{erp?.activeCompany.gstin || 'UNREGISTERED'}</strong></span>
+                <span>PAN: <strong className="text-white">{erp?.activeCompany.pan || 'N/A'}</strong></span>
+                <span>Ph: <strong className="text-white">{erp?.activeCompany.phone || 'N/A'}</strong></span>
+              </div>
+            </div>
+
+            <div className="bg-white/10 rounded-lg p-3 border border-white/15 text-xs space-y-1 sm:min-w-[240px]">
+              <div className="text-[11px] font-semibold text-blue-200 uppercase">Active Invoice Series</div>
+              <div className="font-mono text-base font-bold text-white">
+                {erp?.activeCompany.invoicePrefix}{erp?.activeCompany.invoiceNextNumber}
+              </div>
+              <div className="text-[11px] text-slate-300">
+                Default GST Rate: <strong className="text-white">{erp?.activeCompany.defaultGstRate || '5.00'}%</strong>
+              </div>
+            </div>
+          </div>
+
+          {/* Generate Bill from Single LR (Auto-selects Consignor as Billing Customer) */}
+          <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900">
+                  Generate Tax Invoice from LR
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Selecting an LR automatically fetches its Consignor and selects the matching Billing Customer (manual override allowed).
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              <DynamicFieldsGrid
+                config={billingTemplate.entryConfig}
+                customFields={billCustomFields}
+                onCustomFieldChange={(key, val) => setBillCustomFields((prev) => ({ ...prev, [key]: val }))}
+                renderField={({ field }) => {
+                  switch (field.key) {
+                    case 'selectedBillLrId':
+                      return (
+                        <SearchableSelect
+                          compact
+                          options={invoiceLrOptions}
+                          value={selectedBillLrId}
+                          onChange={handleSelectBillLr}
+                          placeholder={field.placeholder || 'Type LR No or Consignor name (2+ chars)...'}
+                        />
+                      );
+                    case 'billCustomerId':
+                      return (
+                        <SearchableSelect
+                          compact
+                          options={invoiceCustomerOptions}
+                          value={billCustomerId}
+                          onChange={(val) => {
+                            setBillCustomerId(val);
+                            setBillAutoNote('Manually selected Billing Customer from Customer Master.');
+                          }}
+                          placeholder={field.placeholder || 'Select Billing Customer...'}
+                          canQuickAdd={canQuickAddMaster}
+                          onQuickAdd={(q) =>
+                            setQuickAddTarget({
+                              kind: 'customer',
+                              field: 'billCustomerId',
+                              searchText: q,
+                            })
+                          }
+                          quickAddTitle="Quick Add Billing Customer"
+                        />
+                      );
+                    default:
+                      return null;
+                  }
+                }}
+              />
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={!selectedBillLrId || !billCustomerId}
+                  onClick={() => {
+                    const chosenLr = lrs.find((l) => String(l.id) === selectedBillLrId);
+                    const chosenCust = customers.find((c) => String(c.id) === billCustomerId);
+                    if (chosenLr && chosenCust) {
+                      setInvoicePrintLayoutMode('gst_invoice');
+                      openInvoiceForCustomer(chosenCust, [chosenLr]);
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white text-xs font-semibold rounded-md cursor-pointer transition-colors whitespace-nowrap"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Generate Bill</span>
+                </button>
+              </div>
+            </div>
+
+            {billAutoNote && (
+              <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-2">
+                {billAutoNote}
+              </div>
+            )}
+          </div>
+
+          {/* Customer Freight Invoicing Register */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900">
+                  Customer Billing &amp; Freight Invoices
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Generate official GST Tax Invoices from LR records. Automatically reads Transporter Name, Address, Phone, and GSTIN.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="Filter customer or GSTIN..."
+                  value={invoiceCustomerFilter}
+                  onChange={(e) => setInvoiceCustomerFilter(e.target.value)}
+                  className="px-3 py-1.5 text-xs rounded-md border border-slate-300 bg-white"
+                />
+                <ListColumnCustomizer moduleKey="billing" />
+                <button
+                  type="button"
+                  onClick={handleExportBillingCsv}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <tr>
+                    {visibleBillingCols.map((col, idx) => (
+                      <th
+                        key={col.key}
+                        className={`py-2.5 ${idx === 0 ? 'px-4' : 'px-3'} ${
+                          col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
+                        }`}
+                      >
+                        {col.label}
+                      </th>
+                    ))}
+                    <th className="py-2.5 px-4 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {customers.length === 0 ? (
+                    <tr>
+                      <td colSpan={visibleBillingCols.length + 1} className="py-8 text-center text-slate-500">
+                        No customer accounts found. Add customers under Master Management.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredBillingCustomers.map((c) => {
+                      const custLrs = lrs.filter((l) => l.customerId === c.id);
+                      const freightSum = custLrs.reduce((s, l) => s + Number(l.totalFreight || 0), 0);
+                      const gstSum = custLrs.reduce((s, l) => s + Number(l.gstAmount || 0), 0);
+                      const totalVal = freightSum + gstSum;
+
+                      return (
+                        <tr key={c.id} className="hover:bg-slate-50/80 transition-colors">
+                          {visibleBillingCols.map((col, idx) => {
+                            const pad = idx === 0 ? 'px-4' : 'px-3';
+                            switch (col.key) {
+                              case 'customerName':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad}`}>
+                                    <div className="font-semibold text-slate-900">{c.customerName}</div>
+                                    <div className="text-[11px] text-slate-500 truncate max-w-xs">
+                                      {c.billingAddress || c.address || 'Address on file'}
+                                    </div>
+                                  </td>
+                                );
+                              case 'gstin':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad} font-mono text-slate-700`}>
+                                    {c.gstin || 'Unregistered'}
+                                  </td>
+                                );
+                              case 'tripCount':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono font-medium`}>
+                                    {custLrs.length} LRs
+                                  </td>
+                                );
+                              case 'taxableFreight':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono text-slate-800`}>
+                                    {formatINRDecimals(freightSum)}
+                                  </td>
+                                );
+                              case 'gstAmount':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono text-slate-600`}>
+                                    {formatINRDecimals(gstSum)}
+                                  </td>
+                                );
+                              case 'totalValue':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono font-bold text-blue-900`}>
+                                    {formatINRDecimals(totalVal)}
+                                  </td>
+                                );
+                              case 'contact':
+                                return (
+                                  <td key={col.key} className={`py-3 ${pad} font-mono text-slate-600`}>
+                                    {c.mobile || '-'}
+                                  </td>
+                                );
+                              default:
+                                return (
+                                  <td
+                                    key={col.key}
+                                    className={`py-3 ${pad} text-slate-700 ${
+                                      col.align === 'right'
+                                        ? 'text-right font-mono tabular-nums'
+                                        : col.align === 'center'
+                                        ? 'text-center'
+                                        : ''
+                                    }`}
+                                  >
+                                    {formatCustomFieldCellValue(c.customFields?.[col.key])}
+                                  </td>
+                                );
+                            }
+                          })}
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openInvoiceForCustomer(
+                                  c,
+                                  custLrs.length > 0
+                                    ? custLrs
+                                    : [
+                                        {
+                                          id: 9999,
+                                          lrNumber: `${erp?.activeCompany.lrPrefix || 'LR'}-SAMPLE`,
+                                          lrDate: todayIso(),
+                                          vehicleId: vehicles[0]?.id || 1,
+                                          loadingStation: 'Loading Depot',
+                                          destinationStation: 'Destination Hub',
+                                          productName: 'General Goods & Freight Cargo',
+                                          netWeight: '25.500',
+                                          freightRate: '1200',
+                                          totalFreight: '30600.00',
+                                          gstRate: '5',
+                                          gstAmount: '1530.00',
+                                        },
+                                      ]
+                                )
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-md cursor-pointer transition-colors shadow-xs"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>Print Tax Invoice</span>
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1079,95 +1950,144 @@ export function AccountingView() {
 
               {showPurchaseForm && (
                 <form onSubmit={handleSavePurchaseBill} className="p-5 space-y-4 text-xs">
-                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                    <div className="sm:col-span-2">
-                      <label className="block font-medium text-slate-700 mb-1">Supplier / Vendor Party *</label>
-                      <SearchableSelect
-                        compact
-                        required
-                        options={supplierOptions}
-                        value={pbSupplierId}
-                        onChange={handleSelectPurchaseVendor}
-                        placeholder="Select Supplier / Spare Vendor / Fuel Pump..."
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Vendor Invoice No *</label>
-                      <input
-                        type="text"
-                        required
-                        value={pbVendorBillNo}
-                        onChange={(e) => setPbVendorBillNo(e.target.value)}
-                        placeholder="INV-SUP-2041"
-                        className="w-full px-3 py-1.5 border border-slate-300 rounded-md font-mono uppercase"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Expense Ledger</label>
-                      <SearchableSelect
-                        compact
-                        options={expenseAccountOptions}
-                        value={pbExpenseAcctId || (defaultPurchaseExpAccount ? String(defaultPurchaseExpAccount.id) : '')}
-                        onChange={setPbExpenseAcctId}
-                        placeholder="Select Expense Account"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Bill Date</label>
-                      <input
-                        type="date"
-                        value={pbBillDate}
-                        onChange={(e) => setPbBillDate(e.target.value)}
-                        className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Due Date</label>
-                      <input
-                        type="date"
-                        value={pbDueDate}
-                        onChange={(e) => setPbDueDate(e.target.value)}
-                        className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-medium text-slate-700 mb-1">Vehicle (Optional)</label>
-                      <SearchableSelect
-                        compact
-                        options={vehicleOptions}
-                        value={pbVehicleId}
-                        onChange={setPbVehicleId}
-                        placeholder="Common / Specific Vehicle"
-                      />
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <div>
-                        <label className="block font-medium text-slate-700 mb-1">GST Mode</label>
-                        <select
-                          value={pbGstMode}
-                          onChange={(e) =>
-                            setPbGstMode(e.target.value as 'CGST_SGST' | 'IGST' | 'Exempt')
-                          }
-                          className="w-full px-2 py-1.5 border border-slate-300 rounded-md bg-white"
-                        >
-                          <option value="CGST_SGST">CGST+SGST</option>
-                          <option value="IGST">IGST</option>
-                          <option value="Exempt">Exempt</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block font-medium text-slate-700 mb-1">TDS %</label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0"
-                          value={pbTdsRate}
-                          onChange={(e) => setPbTdsRate(e.target.value)}
-                          className="w-full px-2 py-1.5 border border-slate-300 rounded-md font-mono"
-                        />
-                      </div>
-                    </div>
-                  </div>
+                  <DynamicFieldsGrid
+                    config={editingPbId ? purchaseTemplate.editConfig : purchaseTemplate.entryConfig}
+                    customFields={pbCustomFields}
+                    onCustomFieldChange={(key, val) =>
+                      setPbCustomFields((prev) => ({ ...prev, [key]: val }))
+                    }
+                    renderField={({ field }) => {
+                      switch (field.key) {
+                        case 'supplierId':
+                          return (
+                            <SearchableSelect
+                              compact
+                              required={field.required}
+                              options={supplierOptions}
+                              value={pbSupplierId}
+                              onChange={handleSelectPurchaseVendor}
+                              placeholder={field.placeholder || 'Select Supplier / Spare Vendor / Fuel Pump...'}
+                              canQuickAdd={canQuickAddMaster}
+                              onQuickAdd={(q) =>
+                                setQuickAddTarget({
+                                  kind: 'supplier',
+                                  field: 'pbSupplierId',
+                                  searchText: q,
+                                })
+                              }
+                              quickAddTitle="Quick Add Supplier / Vendor"
+                            />
+                          );
+                        case 'vendorBillNo':
+                          return (
+                            <input
+                              type="text"
+                              required={field.required}
+                              value={pbVendorBillNo}
+                              onChange={(e) => setPbVendorBillNo(e.target.value)}
+                              placeholder={field.placeholder || 'INV-SUP-2041'}
+                              className="w-full px-3 py-1.5 border border-slate-300 rounded-md font-mono uppercase"
+                            />
+                          );
+                        case 'expenseAccountId':
+                          return (
+                            <SearchableSelect
+                              compact
+                              options={expenseAccountOptions}
+                              value={pbExpenseAcctId || (defaultPurchaseExpAccount ? String(defaultPurchaseExpAccount.id) : '')}
+                              onChange={setPbExpenseAcctId}
+                              placeholder={field.placeholder || 'Select Expense Account'}
+                              canQuickAdd={canQuickAddAccount}
+                              onQuickAdd={(q) =>
+                                setQuickAddTarget({
+                                  kind: 'account',
+                                  field: 'pbExpenseAcctId',
+                                  defaultGroup: 'Expense',
+                                  searchText: q,
+                                })
+                              }
+                              quickAddTitle="Quick Add Expense Ledger"
+                            />
+                          );
+                        case 'billDate':
+                          return (
+                            <input
+                              type="date"
+                              required={field.required}
+                              value={pbBillDate}
+                              onChange={(e) => setPbBillDate(e.target.value)}
+                              className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                            />
+                          );
+                        case 'dueDate':
+                          return (
+                            <input
+                              type="date"
+                              required={field.required}
+                              value={pbDueDate}
+                              onChange={(e) => setPbDueDate(e.target.value)}
+                              className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                            />
+                          );
+                        case 'vehicleId':
+                          return (
+                            <SearchableSelect
+                              compact
+                              options={vehicleOptions}
+                              value={pbVehicleId}
+                              onChange={setPbVehicleId}
+                              placeholder={field.placeholder || 'Common / Specific Vehicle'}
+                              canQuickAdd={canQuickAddMaster}
+                              onQuickAdd={(q) =>
+                                setQuickAddTarget({
+                                  kind: 'vehicle',
+                                  field: 'pbVehicleId',
+                                  searchText: q,
+                                })
+                              }
+                              quickAddTitle="Quick Add Vehicle"
+                            />
+                          );
+                        case 'gstMode':
+                          return (
+                            <select
+                              value={pbGstMode}
+                              onChange={(e) =>
+                                setPbGstMode(e.target.value as 'CGST_SGST' | 'IGST' | 'Exempt')
+                              }
+                              className="w-full px-2 py-1.5 border border-slate-300 rounded-md bg-white"
+                            >
+                              <option value="CGST_SGST">CGST+SGST</option>
+                              <option value="IGST">IGST</option>
+                              <option value="Exempt">Exempt</option>
+                            </select>
+                          );
+                        case 'tdsRate':
+                          return (
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0"
+                              value={pbTdsRate}
+                              onChange={(e) => setPbTdsRate(e.target.value)}
+                              className="w-full px-2 py-1.5 border border-slate-300 rounded-md font-mono text-right"
+                            />
+                          );
+                        case 'remarks':
+                          return (
+                            <input
+                              type="text"
+                              value={pbRemarks}
+                              onChange={(e) => setPbRemarks(e.target.value)}
+                              placeholder={field.placeholder || 'Purchase remarks / challan reference'}
+                              className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                            />
+                          );
+                        default:
+                          return null;
+                      }
+                    }}
+                  />
 
                   {/* Line Items */}
                   <div className="border border-slate-200 rounded-lg overflow-x-auto">
@@ -1331,7 +2251,7 @@ export function AccountingView() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-center">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
                       <label className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 rounded-lg cursor-pointer hover:bg-slate-50 font-semibold whitespace-nowrap">
                         <Camera className="w-3.5 h-3.5 text-blue-700" />
@@ -1344,13 +2264,6 @@ export function AccountingView() {
                         />
                       </label>
                     </div>
-                    <input
-                      type="text"
-                      value={pbRemarks}
-                      onChange={(e) => setPbRemarks(e.target.value)}
-                      placeholder="Purchase remarks / challan reference"
-                      className="px-3 py-2 border border-slate-300 rounded-lg"
-                    />
                     <div className="flex justify-end gap-2">
                       {editingPbId && (
                         <button
@@ -1413,27 +2326,38 @@ export function AccountingView() {
                     {st}
                   </button>
                 ))}
+                <ListColumnCustomizer moduleKey="purchase_bill" />
+                <button
+                  type="button"
+                  onClick={handleExportPurchaseCsv}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>CSV</span>
+                </button>
               </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left tabular-nums">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
                   <tr>
-                    <th className="py-2.5 px-3 font-semibold">Bill No</th>
-                    <th className="py-2.5 px-3 font-semibold">Date</th>
-                    <th className="py-2.5 px-3 font-semibold">Supplier / Vendor</th>
-                    <th className="py-2.5 px-3 font-semibold">Vendor Inv / Vehicle</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Net Payable</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Paid</th>
-                    <th className="py-2.5 px-3 font-semibold text-right">Balance Due</th>
-                    <th className="py-2.5 px-3 font-semibold">Status</th>
+                    {visiblePurchaseCols.map((col) => (
+                      <th
+                        key={col.key}
+                        className={`py-2.5 px-3 font-semibold ${
+                          col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
+                        }`}
+                      >
+                        {col.label}
+                      </th>
+                    ))}
                     <th className="py-2.5 px-3 font-semibold text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredPurchaseBills.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="py-8 text-center text-slate-500">
+                      <td colSpan={visiblePurchaseCols.length + 1} className="py-8 text-center text-slate-500">
                         No purchase bills recorded yet. Use the form above or AI OCR Scan to book a supplier bill.
                       </td>
                     </tr>
@@ -1441,6 +2365,7 @@ export function AccountingView() {
                     filteredPurchaseBills.map((pb) => {
                       const sup = suppliers.find((s) => s.id === pb.supplierId);
                       const veh = vehicles.find((v) => v.id === pb.vehicleId);
+                      const expAcct = accounts.find((a) => a.id === pb.expenseAccountId);
                       const due = Math.max(0, Math.round((pb.netPayable - pb.paidAmount) * 100) / 100);
                       return (
                         <tr
@@ -1448,28 +2373,79 @@ export function AccountingView() {
                           onClick={() => setSelectedPurchaseBill(pb)}
                           className="hover:bg-blue-50/30 cursor-pointer"
                         >
-                          <td className="py-2.5 px-3 font-mono font-semibold text-blue-700">
-                            {pb.billNumber}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono">{formatDateIN(pb.billDate)}</td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900">
-                            {sup?.supplierName || `Supplier #${pb.supplierId}`}
-                          </td>
-                          <td className="py-2.5 px-3 font-mono text-slate-600">
-                            {pb.vendorBillNo} {veh ? `· ${veh.registrationNumber}` : ''}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono">
-                            {formatINRDecimals(pb.netPayable)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-emerald-700">
-                            {formatINRDecimals(pb.paidAmount)}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-semibold text-red-700">
-                            {formatINRDecimals(due)}
-                          </td>
-                          <td className="py-2.5 px-3 font-semibold text-slate-800">
-                            {pb.paymentStatus}
-                          </td>
+                          {visiblePurchaseCols.map((col) => {
+                            switch (col.key) {
+                              case 'billNumber':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 font-mono font-semibold text-blue-700">
+                                    {pb.billNumber}
+                                  </td>
+                                );
+                              case 'billDate':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 font-mono">
+                                    {formatDateIN(pb.billDate)}
+                                  </td>
+                                );
+                              case 'supplier':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 font-medium text-slate-900">
+                                    {sup?.supplierName || `Supplier #${pb.supplierId}`}
+                                  </td>
+                                );
+                              case 'vendorInvVehicle':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 font-mono text-slate-600">
+                                    {pb.vendorBillNo} {veh ? `· ${veh.registrationNumber}` : ''}
+                                  </td>
+                                );
+                              case 'expenseAccount':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 text-slate-600">
+                                    {expAcct ? `${expAcct.code} — ${expAcct.accountName}` : '-'}
+                                  </td>
+                                );
+                              case 'netPayable':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono">
+                                    {formatINRDecimals(pb.netPayable)}
+                                  </td>
+                                );
+                              case 'paidAmount':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono text-emerald-700">
+                                    {formatINRDecimals(pb.paidAmount)}
+                                  </td>
+                                );
+                              case 'balanceDue':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono font-semibold text-red-700">
+                                    {formatINRDecimals(due)}
+                                  </td>
+                                );
+                              case 'paymentStatus':
+                                return (
+                                  <td key={col.key} className="py-2.5 px-3 font-semibold text-slate-800">
+                                    {pb.paymentStatus}
+                                  </td>
+                                );
+                              default:
+                                return (
+                                  <td
+                                    key={col.key}
+                                    className={`py-2.5 px-3 text-slate-700 ${
+                                      col.align === 'right'
+                                        ? 'text-right font-mono tabular-nums'
+                                        : col.align === 'center'
+                                        ? 'text-center'
+                                        : ''
+                                    }`}
+                                  >
+                                    {formatCustomFieldCellValue(pb.customFields?.[col.key])}
+                                  </td>
+                                );
+                            }
+                          })}
                           <td
                             className="py-2.5 px-3 text-right whitespace-nowrap"
                             onClick={(e) => e.stopPropagation()}
@@ -1519,6 +2495,7 @@ export function AccountingView() {
                       setVRef('');
                       setVChequeNo('');
                       setVNarration('');
+                      setVoucherCustomFields({});
                     }}
                     className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
                   >
@@ -1526,104 +2503,151 @@ export function AccountingView() {
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Voucher Type</label>
-                  <select
-                    value={vType}
-                    onChange={(e) => {
-                      const next = e.target.value as 'Payment' | 'Receipt' | 'Journal' | 'Contra';
-                      setVType(next);
-                      if (next !== 'Payment') setBillAllocMap({});
-                    }}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="Payment">Payment Voucher</option>
-                    <option value="Receipt">Receipt Voucher</option>
-                    <option value="Journal">Journal Voucher</option>
-                    <option value="Contra">Contra (Cash / Bank Transfer)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Voucher Date</label>
-                  <input
-                    type="date"
-                    value={vDate}
-                    onChange={(e) => setVDate(e.target.value)}
-                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Amount (₹)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    required
-                    value={vAmount}
-                    onChange={(e) => setVAmount(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                  />
-                </div>
-
-                {vType === 'Payment' && (
-                  <div>
-                    <label className="block font-medium text-slate-700 mb-1">
-                      Supplier Filter (Pending Purchase Bills)
-                    </label>
-                    <SearchableSelect
-                      options={supplierOptions}
-                      value={paymentSupplierId}
-                      onChange={(val) => {
-                        setPaymentSupplierId(val);
-                        setBillAllocMap({});
-                      }}
-                      placeholder="Optional: Filter supplier bills"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Debit Account (Dr) *</label>
-                  <SearchableSelect
-                    required
-                    options={accountOptions}
-                    value={drAccountId}
-                    onChange={setDrAccountId}
-                    placeholder="Select Debit Account"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Credit Account (Cr) *</label>
-                  <SearchableSelect
-                    required
-                    options={accountOptions}
-                    value={crAccountId}
-                    onChange={setCrAccountId}
-                    placeholder="Select Credit Account"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Cheque No</label>
-                  <input
-                    type="text"
-                    value={vChequeNo}
-                    onChange={(e) => setVChequeNo(e.target.value)}
-                    placeholder="CHQ-001425"
-                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Reference / UTR</label>
-                  <input
-                    type="text"
-                    value={vRef}
-                    onChange={(e) => setVRef(e.target.value)}
-                    placeholder="UTR / NEFT / Bill Ref"
-                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
-                  />
-                </div>
-              </div>
+              <DynamicFieldsGrid
+                config={editingVoucherId ? voucherTemplate.editConfig : voucherTemplate.entryConfig}
+                customFields={voucherCustomFields}
+                onCustomFieldChange={(key, val) =>
+                  setVoucherCustomFields((prev) => ({ ...prev, [key]: val }))
+                }
+                renderField={({ field }) => {
+                  switch (field.key) {
+                    case 'voucherType':
+                      return (
+                        <select
+                          value={vType}
+                          onChange={(e) => {
+                            const next = e.target.value as 'Payment' | 'Receipt' | 'Journal' | 'Contra';
+                            setVType(next);
+                            if (next !== 'Payment') setBillAllocMap({});
+                          }}
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md bg-white"
+                        >
+                          <option value="Payment">Payment Voucher</option>
+                          <option value="Receipt">Receipt Voucher</option>
+                          <option value="Journal">Journal Voucher</option>
+                          <option value="Contra">Contra (Cash / Bank Transfer)</option>
+                        </select>
+                      );
+                    case 'voucherDate':
+                      return (
+                        <input
+                          type="date"
+                          required={field.required}
+                          value={vDate}
+                          onChange={(e) => setVDate(e.target.value)}
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
+                        />
+                      );
+                    case 'amount':
+                      return (
+                        <input
+                          type="number"
+                          step="0.01"
+                          required={field.required}
+                          value={vAmount}
+                          onChange={(e) => setVAmount(e.target.value)}
+                          placeholder={field.placeholder || '0.00'}
+                          className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md text-right"
+                        />
+                      );
+                    case 'paymentSupplierId':
+                      if (vType !== 'Payment') return null;
+                      return (
+                        <SearchableSelect
+                          options={supplierOptions}
+                          value={paymentSupplierId}
+                          onChange={(val) => {
+                            setPaymentSupplierId(val);
+                            setBillAllocMap({});
+                          }}
+                          placeholder={field.placeholder || 'Optional: Filter supplier bills'}
+                          canQuickAdd={canQuickAddMaster}
+                          onQuickAdd={(q) =>
+                            setQuickAddTarget({
+                              kind: 'supplier',
+                              field: 'paymentSupplierId',
+                              searchText: q,
+                            })
+                          }
+                          quickAddTitle="Quick Add Supplier"
+                        />
+                      );
+                    case 'drAccountId':
+                      return (
+                        <SearchableSelect
+                          required={field.required}
+                          options={accountOptions}
+                          value={drAccountId}
+                          onChange={setDrAccountId}
+                          placeholder={field.placeholder || 'Select Debit Account'}
+                          canQuickAdd={canQuickAddAccount}
+                          onQuickAdd={(q) =>
+                            setQuickAddTarget({
+                              kind: 'account',
+                              field: 'drAccountId',
+                              defaultGroup: 'Expense',
+                              searchText: q,
+                            })
+                          }
+                          quickAddTitle="Quick Add Ledger Account"
+                        />
+                      );
+                    case 'crAccountId':
+                      return (
+                        <SearchableSelect
+                          required={field.required}
+                          options={accountOptions}
+                          value={crAccountId}
+                          onChange={setCrAccountId}
+                          placeholder={field.placeholder || 'Select Credit Account'}
+                          canQuickAdd={canQuickAddAccount}
+                          onQuickAdd={(q) =>
+                            setQuickAddTarget({
+                              kind: 'account',
+                              field: 'crAccountId',
+                              defaultGroup: 'Asset',
+                              searchText: q,
+                            })
+                          }
+                          quickAddTitle="Quick Add Ledger Account"
+                        />
+                      );
+                    case 'chequeNo':
+                      return (
+                        <input
+                          type="text"
+                          value={vChequeNo}
+                          onChange={(e) => setVChequeNo(e.target.value)}
+                          placeholder={field.placeholder || 'CHQ-001425'}
+                          className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                        />
+                      );
+                    case 'referenceNo':
+                      return (
+                        <input
+                          type="text"
+                          value={vRef}
+                          onChange={(e) => setVRef(e.target.value)}
+                          placeholder={field.placeholder || 'UTR / NEFT / Bill Ref'}
+                          className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-md"
+                        />
+                      );
+                    case 'narration':
+                      return (
+                        <input
+                          type="text"
+                          required={field.required}
+                          value={vNarration}
+                          onChange={(e) => setVNarration(e.target.value)}
+                          placeholder={field.placeholder || 'Narration / particulars'}
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
+                        />
+                      );
+                    default:
+                      return null;
+                  }
+                }}
+              />
 
               {vType === 'Payment' && (
                 <div className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50/50">
@@ -1717,14 +2741,6 @@ export function AccountingView() {
                 </div>
               )}
 
-              <input
-                type="text"
-                required
-                value={vNarration}
-                onChange={(e) => setVNarration(e.target.value)}
-                placeholder="Narration / particulars"
-                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md"
-              />
               <div className="flex items-center gap-2">
                 <button
                   type="submit"
@@ -1746,6 +2762,7 @@ export function AccountingView() {
                       setVRef('');
                       setVChequeNo('');
                       setVNarration('');
+                      setVoucherCustomFields({});
                     }}
                     className="px-4 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
                   >
@@ -1821,64 +2838,136 @@ export function AccountingView() {
                 <option value="Contra">Contra</option>
                 <option value="Settlement">Settlement</option>
               </select>
+              <ListColumnCustomizer moduleKey="voucher_entry" />
+              <button
+                type="button"
+                onClick={handleExportDaybookCsv}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
             </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left tabular-nums">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
                 <tr>
-                  <th className="py-2.5 px-3 font-semibold">Date</th>
-                  <th className="py-2.5 px-3 font-semibold">Voucher No</th>
-                  <th className="py-2.5 px-3 font-semibold">Type</th>
-                  <th className="py-2.5 px-3 font-semibold">Cheque / Ref</th>
-                  <th className="py-2.5 px-3 font-semibold">Narration</th>
-                  <th className="py-2.5 px-3 font-semibold text-right">Debit</th>
-                  <th className="py-2.5 px-3 font-semibold text-right">Credit</th>
+                  {visibleDaybookCols.map((col) => (
+                    <th
+                      key={col.key}
+                      className={`py-2.5 px-3 font-semibold ${
+                        col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
+                      }`}
+                    >
+                      {col.label}
+                    </th>
+                  ))}
                   <th className="py-2.5 px-3 font-semibold text-right">Edit</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredDaybook.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-8 text-center text-slate-500">
+                    <td colSpan={visibleDaybookCols.length + 1} className="py-8 text-center text-slate-500">
                       No vouchers posted yet. Create a Purchase Bill or Double-Entry Voucher to see entries here.
                     </td>
                   </tr>
                 ) : (
-                  filteredDaybook.slice(0, 250).map((v) => (
-                    <tr
-                      key={v.id}
-                      onClick={() => setSelectedVoucher(v)}
-                      className="hover:bg-blue-50/30 cursor-pointer"
-                    >
-                      <td className="py-2 px-3 font-mono">{formatDateIN(v.voucherDate)}</td>
-                      <td className="py-2 px-3 font-mono font-semibold text-blue-700">
-                        {v.voucherNumber}
-                      </td>
-                      <td className="py-2 px-3">{v.voucherType}</td>
-                      <td className="py-2 px-3 font-mono text-slate-600">
-                        {v.chequeNo || v.referenceNo || '-'}
-                      </td>
-                      <td className="py-2 px-3 text-slate-700 max-w-md truncate">{v.narration}</td>
-                      <td className="py-2 px-3 text-right font-mono">{formatINRDecimals(v.totalDebit)}</td>
-                      <td className="py-2 px-3 text-right font-mono">{formatINRDecimals(v.totalCredit)}</td>
-                      <td
-                        className="py-2 px-3 text-right"
-                        onClick={(e) => e.stopPropagation()}
+                  filteredDaybook.slice(0, 250).map((v) => {
+                    const sup = v.supplierId ? suppliers.find((s) => s.id === v.supplierId) : null;
+                    const cust = v.customerId ? customers.find((c) => c.id === v.customerId) : null;
+                    return (
+                      <tr
+                        key={v.id}
+                        onClick={() => setSelectedVoucher(v)}
+                        className="hover:bg-blue-50/30 cursor-pointer"
                       >
-                        {canWrite && !v.bankReconciled && (
-                          <button
-                            type="button"
-                            onClick={() => startEditVoucher(v)}
-                            className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
-                            title="Edit voucher"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                        {visibleDaybookCols.map((col) => {
+                          switch (col.key) {
+                            case 'voucherDate':
+                              return (
+                                <td key={col.key} className="py-2 px-3 font-mono">
+                                  {formatDateIN(v.voucherDate)}
+                                </td>
+                              );
+                            case 'voucherNumber':
+                              return (
+                                <td key={col.key} className="py-2 px-3 font-mono font-semibold text-blue-700">
+                                  {v.voucherNumber}
+                                </td>
+                              );
+                            case 'voucherType':
+                              return (
+                                <td key={col.key} className="py-2 px-3">
+                                  {v.voucherType}
+                                </td>
+                              );
+                            case 'chequeRef':
+                              return (
+                                <td key={col.key} className="py-2 px-3 font-mono text-slate-600">
+                                  {v.chequeNo || v.referenceNo || '-'}
+                                </td>
+                              );
+                            case 'party':
+                              return (
+                                <td key={col.key} className="py-2 px-3 text-slate-700">
+                                  {sup?.supplierName || cust?.customerName || '-'}
+                                </td>
+                              );
+                            case 'narration':
+                              return (
+                                <td key={col.key} className="py-2 px-3 text-slate-700 max-w-md truncate">
+                                  {v.narration}
+                                </td>
+                              );
+                            case 'totalDebit':
+                              return (
+                                <td key={col.key} className="py-2 px-3 text-right font-mono">
+                                  {formatINRDecimals(v.totalDebit)}
+                                </td>
+                              );
+                            case 'totalCredit':
+                              return (
+                                <td key={col.key} className="py-2 px-3 text-right font-mono">
+                                  {formatINRDecimals(v.totalCredit)}
+                                </td>
+                              );
+                            default:
+                              return (
+                                <td
+                                  key={col.key}
+                                  className={`py-2 px-3 text-slate-700 ${
+                                    col.align === 'right'
+                                      ? 'text-right font-mono tabular-nums'
+                                      : col.align === 'center'
+                                      ? 'text-center'
+                                      : ''
+                                  }`}
+                                >
+                                  {formatCustomFieldCellValue(v.customFields?.[col.key])}
+                                </td>
+                              );
+                          }
+                        })}
+                        <td
+                          className="py-2 px-3 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {canWrite && !v.bankReconciled && (
+                            <button
+                              type="button"
+                              onClick={() => startEditVoucher(v)}
+                              className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
+                              title="Edit voucher"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1898,15 +2987,35 @@ export function AccountingView() {
                 Click any transaction row to inspect full balanced voucher
               </div>
             </div>
-            <div className="w-80">
-              <SearchableSelect
-                compact
-                allowEmpty={false}
-                options={accountOptions}
-                value={selectedAccountId || (accounts[0] ? String(accounts[0].id) : '')}
-                onChange={setSelectedAccountId}
-                placeholder="Search ledger account..."
-              />
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="w-80">
+                <SearchableSelect
+                  compact
+                  allowEmpty={false}
+                  options={accountOptions}
+                  value={selectedAccountId || (accounts[0] ? String(accounts[0].id) : '')}
+                  onChange={setSelectedAccountId}
+                  placeholder="Search ledger account..."
+                  canQuickAdd={canQuickAddAccount}
+                  onQuickAdd={(q) =>
+                    setQuickAddTarget({
+                      kind: 'account',
+                      field: 'selectedAccountId',
+                      defaultGroup: 'Expense',
+                      searchText: q,
+                    })
+                  }
+                  quickAddTitle="Quick Add Ledger Account"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={handleExportLedgerCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
             </div>
           </div>
           <div className="overflow-x-auto">
@@ -1978,73 +3087,159 @@ export function AccountingView() {
 
       {/* ================= TAB 5: TRIAL BALANCE ================= */}
       {tab === 'trial' && (
-        <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
-          <table className="w-full text-xs text-left tabular-nums">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-              <tr>
-                <th className="py-2.5 px-3 font-semibold">Code</th>
-                <th className="py-2.5 px-3 font-semibold">Account Name (Click to Open Ledger)</th>
-                <th className="py-2.5 px-3 font-semibold">Group</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Closing Debit</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Closing Credit</th>
-                <th className="py-2.5 px-3 font-semibold text-right">Edit</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {statements.trialBalance.map((row) => {
-                const fullAcc = accounts.find((a) => a.id === row.id);
-                return (
-                  <tr
-                    key={row.id}
-                    onClick={() => {
-                      setSelectedAccountId(String(row.id));
-                      setTab('ledger');
-                    }}
-                    className="hover:bg-blue-50/30 cursor-pointer"
-                  >
-                    <td className="py-2 px-3 font-mono">{row.code}</td>
-                    <td className="py-2 px-3 font-medium text-blue-700">{row.accountName}</td>
-                    <td className="py-2 px-3 text-slate-500">{row.accountGroup}</td>
-                    <td className="py-2 px-3 text-right font-mono">
-                      {row.closingDebit ? formatINRDecimals(row.closingDebit) : '-'}
-                    </td>
-                    <td className="py-2 px-3 text-right font-mono">
-                      {row.closingCredit ? formatINRDecimals(row.closingCredit) : '-'}
-                    </td>
-                    <td
-                      className="py-2 px-3 text-right"
-                      onClick={(e) => e.stopPropagation()}
+        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900">
+                Trial Balance &amp; Chart of Accounts ({statements.trialBalance.length} ledgers)
+              </h2>
+              <div className="text-[11px] text-slate-500">
+                Click any account row to drill down into its Ledger Statement
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <ListColumnCustomizer moduleKey="chart_of_accounts" />
+              <button
+                type="button"
+                onClick={handleExportTrialBalanceCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left tabular-nums">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <tr>
+                  {visibleCoaCols.map((col) => (
+                    <th
+                      key={col.key}
+                      className={`py-2.5 px-3 font-semibold ${
+                        col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
+                      }`}
                     >
-                      {canWrite && fullAcc && (
-                        <button
-                          type="button"
-                          onClick={() => openEditAccountModal(fullAcc)}
-                          className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
-                          title="Edit ledger account"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-            <tfoot className="bg-slate-50 border-t-2 border-slate-300 font-bold">
-              <tr>
-                <td colSpan={3} className="py-2.5 px-3">
-                  Total Trial Balance
-                </td>
-                <td className="py-2.5 px-3 text-right font-mono">
-                  {formatINRDecimals(statements.trialBalanceTotals.debit)}
-                </td>
-                <td className="py-2.5 px-3 text-right font-mono">
-                  {formatINRDecimals(statements.trialBalanceTotals.credit)}
-                </td>
-                <td />
-              </tr>
-            </tfoot>
-          </table>
+                      {col.label}
+                    </th>
+                  ))}
+                  <th className="py-2.5 px-3 font-semibold text-right">Edit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {statements.trialBalance.map((row) => {
+                  const fullAcc = accounts.find((a) => a.id === row.id);
+                  return (
+                    <tr
+                      key={row.id}
+                      onClick={() => {
+                        setSelectedAccountId(String(row.id));
+                        setTab('ledger');
+                      }}
+                      className="hover:bg-blue-50/30 cursor-pointer"
+                    >
+                      {visibleCoaCols.map((col) => {
+                        switch (col.key) {
+                          case 'code':
+                            return (
+                              <td key={col.key} className="py-2 px-3 font-mono">
+                                {row.code}
+                              </td>
+                            );
+                          case 'accountName':
+                            return (
+                              <td key={col.key} className="py-2 px-3 font-medium text-blue-700">
+                                {row.accountName}
+                              </td>
+                            );
+                          case 'accountGroup':
+                            return (
+                              <td key={col.key} className="py-2 px-3 text-slate-500">
+                                {row.accountGroup}
+                              </td>
+                            );
+                          case 'subType':
+                            return (
+                              <td key={col.key} className="py-2 px-3 text-slate-500">
+                                {row.subType}
+                              </td>
+                            );
+                          case 'closingDebit':
+                            return (
+                              <td key={col.key} className="py-2 px-3 text-right font-mono">
+                                {row.closingDebit ? formatINRDecimals(row.closingDebit) : '-'}
+                              </td>
+                            );
+                          case 'closingCredit':
+                            return (
+                              <td key={col.key} className="py-2 px-3 text-right font-mono">
+                                {row.closingCredit ? formatINRDecimals(row.closingCredit) : '-'}
+                              </td>
+                            );
+                          default:
+                            return (
+                              <td
+                                key={col.key}
+                                className={`py-2 px-3 text-slate-700 ${
+                                  col.align === 'right'
+                                    ? 'text-right font-mono tabular-nums'
+                                    : col.align === 'center'
+                                    ? 'text-center'
+                                    : ''
+                                }`}
+                              >
+                                {formatCustomFieldCellValue(fullAcc?.customFields?.[col.key])}
+                              </td>
+                            );
+                        }
+                      })}
+                      <td
+                        className="py-2 px-3 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {canWrite && fullAcc && (
+                          <button
+                            type="button"
+                            onClick={() => openEditAccountModal(fullAcc)}
+                            className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
+                            title="Edit ledger account"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot className="bg-slate-50 border-t-2 border-slate-300 font-bold">
+                <tr>
+                  {visibleCoaCols.map((col, idx) => {
+                    if (col.key === 'closingDebit') {
+                      return (
+                        <td key={col.key} className="py-2.5 px-3 text-right font-mono">
+                          {formatINRDecimals(statements.trialBalanceTotals.debit)}
+                        </td>
+                      );
+                    }
+                    if (col.key === 'closingCredit') {
+                      return (
+                        <td key={col.key} className="py-2.5 px-3 text-right font-mono">
+                          {formatINRDecimals(statements.trialBalanceTotals.credit)}
+                        </td>
+                      );
+                    }
+                    return (
+                      <td key={col.key} className="py-2.5 px-3">
+                        {idx === 0 ? 'Total Trial Balance' : ''}
+                      </td>
+                    );
+                  })}
+                  <td />
+                </tr>
+              </tfoot>
+            </table>
+          </div>
         </div>
       )}
 
@@ -2333,6 +3528,14 @@ export function AccountingView() {
                   {st}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={handleExportBrsCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>CSV</span>
+              </button>
             </div>
           </div>
 
@@ -2410,6 +3613,22 @@ export function AccountingView() {
             className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 text-xs"
             onClick={(e) => e.stopPropagation()}
           >
+            {/* Transporter Header from Company Settings */}
+            <div className="border-b border-slate-200 pb-3 flex justify-between items-start">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900 uppercase">
+                  {erp?.activeCompany.name}
+                </h3>
+                <div className="text-[11px] text-slate-500">
+                  {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}{erp?.activeCompany.city} {erp?.activeCompany.state} - {erp?.activeCompany.pincode}
+                </div>
+              </div>
+              <div className="text-right text-[11px] font-mono text-slate-600">
+                <div>GSTIN: <strong className="text-slate-900">{erp?.activeCompany.gstin || 'N/A'}</strong></div>
+                <div>Ph: {erp?.activeCompany.phone || 'N/A'}</div>
+              </div>
+            </div>
+
             <div className="flex items-start justify-between border-b border-slate-200 pb-3">
               <div>
                 <div className="font-mono font-bold text-base text-blue-700">
@@ -2425,6 +3644,14 @@ export function AccountingView() {
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 font-semibold rounded-lg cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5 text-blue-700" />
+                  <span>Print Bill</span>
+                </button>
                 {canWrite && (
                   <button
                     type="button"
@@ -2585,6 +3812,22 @@ export function AccountingView() {
             className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full p-5 space-y-4 text-xs"
             onClick={(e) => e.stopPropagation()}
           >
+            {/* Transporter Header from Company Settings */}
+            <div className="border-b border-slate-200 pb-3 flex justify-between items-start">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900 uppercase">
+                  {erp?.activeCompany.name}
+                </h3>
+                <div className="text-[11px] text-slate-500">
+                  {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}{erp?.activeCompany.city} {erp?.activeCompany.state} - {erp?.activeCompany.pincode}
+                </div>
+              </div>
+              <div className="text-right text-[11px] font-mono text-slate-600">
+                <div>GSTIN: <strong className="text-slate-900">{erp?.activeCompany.gstin || 'N/A'}</strong></div>
+                <div>Ph: {erp?.activeCompany.phone || 'N/A'}</div>
+              </div>
+            </div>
+
             <div className="flex items-start justify-between border-b border-slate-200 pb-3">
               <div>
                 <div className="font-mono font-bold text-base text-blue-700">
@@ -2678,6 +3921,442 @@ export function AccountingView() {
         </div>
       )}
 
+      {/* ================= OFFICIAL FREIGHT TAX INVOICE MODAL ================= */}
+      {selectedInvoice && (() => {
+        const taxable = selectedInvoice.lrs.reduce(
+          (sum, lr) => sum + Number(lr.totalFreight || 0),
+          0
+        );
+        const compState = (erp?.activeCompany.state || '').trim().toLowerCase();
+        const custState = (selectedInvoice.customer.state || compState).trim().toLowerCase();
+        const compGstPrefix = (erp?.activeCompany.gstin || '').slice(0, 2);
+        const custGstPrefix = (selectedInvoice.customer.gstin || '').slice(0, 2);
+        const isIntraState =
+          (compGstPrefix && custGstPrefix && compGstPrefix === custGstPrefix) ||
+          compState === custState;
+
+        const defaultRate = Number(erp?.activeCompany.defaultGstRate ?? 5);
+        let cgstAmount = 0;
+        let sgstAmount = 0;
+        let igstAmount = 0;
+
+        if (isIntraState) {
+          cgstAmount = Math.round(taxable * (defaultRate / 2) * 100) / 10000;
+          sgstAmount = cgstAmount;
+        } else {
+          igstAmount = Math.round(taxable * defaultRate * 100) / 10000;
+        }
+
+        const totalInvoiceVal = taxable + cgstAmount + sgstAmount + igstAmount;
+        const bPrintCfg = billingTemplate.printConfig;
+        const pageCssSize =
+          bPrintCfg.paperSize === 'custom'
+            ? `${bPrintCfg.customWidthMm}mm ${bPrintCfg.customHeightMm}mm`
+            : `${bPrintCfg.paperSize} ${bPrintCfg.orientation}`;
+        const printPageRule = `@media print { @page { size: ${pageCssSize}; margin: ${bPrintCfg.marginsMm.top}mm ${bPrintCfg.marginsMm.right}mm ${bPrintCfg.marginsMm.bottom}mm ${bPrintCfg.marginsMm.left}mm; } }`;
+        const printFontCls =
+          bPrintCfg.fontFamily === 'serif'
+            ? 'font-serif'
+            : bPrintCfg.fontFamily === 'mono'
+            ? 'font-mono'
+            : 'font-sans';
+        const pFieldMap = new Map(bPrintCfg.fields.map((f) => [f.key, f]));
+        const pFieldVisible = (k: string) => pFieldMap.get(k)?.visible ?? true;
+        const pFieldLabel = (k: string, fallback: string) => pFieldMap.get(k)?.label || fallback;
+        const customPrintFields = bPrintCfg.fields.filter((f) => f.isCustom && f.visible);
+        const lrRefSummary = selectedInvoice.lrs.map((lr) => lr.lrNumber).join(', ');
+        const invoicePrintValues = {
+          invoiceNumber: selectedInvoice.invoiceNo,
+          invoiceDate: formatDateIN(selectedInvoice.invoiceDate),
+          partyName: selectedInvoice.customer.customerName,
+          partyGstin: selectedInvoice.customer.gstin || 'Unregistered',
+          billingAddress: selectedInvoice.customer.billingAddress || 'Office Address on File',
+          lrNumber: lrRefSummary,
+          hsnSac: '996511',
+          taxableAmount: formatINRDecimals(taxable),
+          gstAmount: formatINRDecimals(cgstAmount + sgstAmount + igstAmount),
+          totalAmount: formatINRDecimals(totalInvoiceVal),
+        };
+
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+            onClick={() => setSelectedInvoice(null)}
+          >
+            <div
+              className="bg-white border border-slate-300 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <style>{printPageRule}</style>
+              {/* Toolbar */}
+              <div className="bg-slate-900 text-white px-4 py-3 flex flex-wrap items-center justify-between gap-2 no-print">
+                <div className="flex items-center gap-2">
+                  <ReceiptIndianRupee className="w-4 h-4 text-blue-400" />
+                  <span className="font-semibold text-sm">
+                    Freight Tax Invoice — {selectedInvoice.invoiceNo}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    ({erp?.activeCompany.name})
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center rounded-md bg-slate-800 p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setInvoicePrintLayoutMode('gst_invoice')}
+                      className={`px-2 py-1 rounded cursor-pointer ${
+                        invoicePrintLayoutMode === 'gst_invoice'
+                          ? 'bg-blue-600 text-white font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      GST Tax Invoice
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setInvoicePrintLayoutMode('configured_sheet')}
+                      className={`px-2 py-1 rounded cursor-pointer ${
+                        invoicePrintLayoutMode === 'configured_sheet'
+                          ? 'bg-blue-600 text-white font-semibold'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      Configured Layout
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadDynamicModulePdf({
+                        companyName: erp?.activeCompany.name || 'Transport Company',
+                        companyAddress: [erp?.activeCompany.address, erp?.activeCompany.city, erp?.activeCompany.state]
+                          .filter(Boolean)
+                          .join(', '),
+                        companyGstin: erp?.activeCompany.gstin,
+                        companyPhone: erp?.activeCompany.phone,
+                        refBadge: selectedInvoice.invoiceNo,
+                        values: invoicePrintValues,
+                        customFields: billCustomFields,
+                        printConfig: bPrintCfg,
+                        fileName: `Invoice_${selectedInvoice.invoiceNo}.pdf`,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-semibold rounded-lg cursor-pointer transition-colors shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded-lg cursor-pointer transition-colors shadow-xs"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print Tax Invoice</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedInvoice(null)}
+                    className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {invoicePrintLayoutMode === 'configured_sheet' ? (
+                <div className="p-5 bg-slate-100 print:p-0 print:bg-white">
+                  <DynamicPrintDocument
+                    printConfig={bPrintCfg}
+                    company={erp?.activeCompany}
+                    logoUrl={branding.logoUrl}
+                    signatureUrl={branding.signatureUrl}
+                    values={invoicePrintValues}
+                    customFields={billCustomFields}
+                  />
+                </div>
+              ) : (
+              /* Printable Invoice Sheet */
+              <div
+                className={`bg-white text-slate-900 space-y-4 print:p-0 print:m-0 ${printFontCls}`}
+                style={{
+                  padding: `${bPrintCfg.paddingPx}px`,
+                  fontSize: `${bPrintCfg.fontSizePt}pt`,
+                }}
+              >
+                {/* Transporter Header from Company Settings */}
+                {branding.letterheadHeaderUrl && bPrintCfg.showLogo ? (
+                  <div className="text-center border-b-2 pb-3" style={{ borderColor: bPrintCfg.borderColor }}>
+                    <img
+                      src={branding.letterheadHeaderUrl}
+                      alt="Letterhead"
+                      referrerPolicy="no-referrer"
+                      className="max-h-24 w-full object-contain mx-auto"
+                    />
+                  </div>
+                ) : (
+                  <div
+                    className="border-b-2 pb-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4"
+                    style={{ borderColor: bPrintCfg.borderColor }}
+                  >
+                    <div className="space-y-1 max-w-[65%]">
+                      <div className="flex items-center gap-2.5">
+                        {bPrintCfg.showLogo &&
+                          (branding.logoUrl ? (
+                            <img
+                              src={branding.logoUrl}
+                              alt="Logo"
+                              referrerPolicy="no-referrer"
+                              className="w-10 h-10 object-contain rounded border border-slate-200 bg-white"
+                            />
+                          ) : (
+                            <div
+                              className="w-9 h-9 rounded text-white flex items-center justify-center font-black text-sm shrink-0"
+                              style={{ backgroundColor: bPrintCfg.accentColor }}
+                            >
+                              {erp?.activeCompany.name.slice(0, 2).toUpperCase()}
+                            </div>
+                          ))}
+                        <div>
+                          <h1 className="font-display text-xl font-black text-slate-900 tracking-tight uppercase leading-tight">
+                            {erp?.activeCompany.name}
+                          </h1>
+                          <div className="text-[11px] font-semibold text-slate-700">
+                            {erp?.activeCompany.legalName}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-600 leading-snug">
+                        {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}
+                        {erp?.activeCompany.city || ''} {erp?.activeCompany.state || ''} {erp?.activeCompany.pincode ? `- ${erp.activeCompany.pincode}` : ''}
+                      </div>
+                      <div className="text-[11px] text-slate-700 font-mono">
+                        Phone: <strong className="text-slate-900">{erp?.activeCompany.phone || 'N/A'}</strong>
+                        {erp?.activeCompany.email && <span> · Email: {erp.activeCompany.email}</span>}
+                      </div>
+                    </div>
+
+                    <div className="text-right space-y-1">
+                      <div
+                        className="inline-block px-2.5 py-0.5 rounded text-white font-mono text-[11px] font-bold uppercase tracking-wider"
+                        style={{ backgroundColor: bPrintCfg.accentColor }}
+                      >
+                        {bPrintCfg.documentTitle || 'TAX INVOICE'}
+                      </div>
+                      {bPrintCfg.headerSubtitle && (
+                        <div className="text-[10px] font-semibold text-slate-500">
+                          {bPrintCfg.headerSubtitle}
+                        </div>
+                      )}
+                      <div className="font-mono text-xs font-bold text-slate-900">
+                        GSTIN: {erp?.activeCompany.gstin || 'UNREGISTERED'}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-600">
+                        PAN: {erp?.activeCompany.pan || 'N/A'}
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-medium">
+                        State: {erp?.activeCompany.state || 'Maharashtra'} (Code: {(erp?.activeCompany.gstin || '').slice(0, 2) || '--'})
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Invoice Meta Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 border border-slate-300 rounded p-2.5 bg-slate-50/60 font-mono text-xs">
+                  {pFieldVisible('invoiceNumber') && (
+                    <div>
+                      <div className="text-[10px] font-sans font-semibold text-slate-500 uppercase">
+                        {pFieldLabel('invoiceNumber', 'Invoice Number')}
+                      </div>
+                      <div className="font-bold text-slate-900 text-sm">{selectedInvoice.invoiceNo}</div>
+                    </div>
+                  )}
+                  {pFieldVisible('invoiceDate') && (
+                    <div>
+                      <div className="text-[10px] font-sans font-semibold text-slate-500 uppercase">
+                        {pFieldLabel('invoiceDate', 'Invoice Date')}
+                      </div>
+                      <div className="font-bold text-slate-900">{formatDateIN(selectedInvoice.invoiceDate)}</div>
+                    </div>
+                  )}
+                  <div>
+                    <div className="text-[10px] font-sans font-semibold text-slate-500 uppercase">Place of Supply</div>
+                    <div className="font-bold text-slate-900">{selectedInvoice.customer.state || erp?.activeCompany.state || 'State'}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] font-sans font-semibold text-slate-500 uppercase">GTA Reverse Charge</div>
+                    <div className="font-bold text-emerald-800 font-sans">Applicable (RCM)</div>
+                  </div>
+                </div>
+
+                {/* Customer Bill To */}
+                <div className="border border-slate-300 rounded p-3 bg-white space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider border-b border-slate-200 pb-1" style={{ color: bPrintCfg.accentColor }}>
+                    Billed To Customer (Recipient)
+                  </div>
+                  {pFieldVisible('partyName') && (
+                    <div className="font-bold text-slate-900 text-sm">{selectedInvoice.customer.customerName}</div>
+                  )}
+                  {pFieldVisible('billingAddress') && (
+                    <div className="text-[11px] text-slate-600">
+                      {pFieldLabel('billingAddress', 'Billing Address')}: {selectedInvoice.customer.billingAddress || 'Office Address on File'}
+                    </div>
+                  )}
+                  {pFieldVisible('partyGstin') && (
+                    <div className="font-mono text-[11px] text-slate-700">
+                      {pFieldLabel('partyGstin', 'GSTIN')}: <strong>{selectedInvoice.customer.gstin || 'Unregistered'}</strong>
+                    </div>
+                  )}
+                  {customPrintFields.length > 0 && (
+                    <div className="pt-1.5 mt-1.5 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {customPrintFields.map((cf) => (
+                        <div key={cf.key} className="text-[11px]">
+                          <span className="text-slate-500">{cf.label}: </span>
+                          <strong className="text-slate-900">{String(billCustomFields[cf.key] ?? '-')}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Particulars Table */}
+                <div className="border border-slate-300 rounded overflow-hidden">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-100 border-b border-slate-300 text-slate-700 font-bold uppercase text-[10px]">
+                      <tr>
+                        <th className="py-2 px-3 w-8">#</th>
+                        <th className="py-2 px-3">Service / Particulars</th>
+                        {pFieldVisible('hsnSac') && (
+                          <th className="py-2 px-3 font-mono">{pFieldLabel('hsnSac', 'SAC')}</th>
+                        )}
+                        {pFieldVisible('lrNumber') && (
+                          <th className="py-2 px-3 font-mono">{pFieldLabel('lrNumber', 'LR No / Date')}</th>
+                        )}
+                        <th className="py-2 px-3 font-mono">Vehicle</th>
+                        <th className="py-2 px-3 text-right">Net Wt</th>
+                        <th className="py-2 px-3 text-right">Rate</th>
+                        <th className="py-2 px-3 text-right">Taxable (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 font-mono">
+                      {selectedInvoice.lrs.map((lr, idx) => (
+                        <tr key={lr.id || idx}>
+                          <td className="py-2.5 px-3 font-sans text-slate-500">{idx + 1}</td>
+                          <td className="py-2.5 px-3 font-sans">
+                            <div className="font-bold text-slate-900">
+                              Freight Transport — {lr.productName}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-sans">
+                              {lr.loadingStation} &rarr; {lr.destinationStation}
+                            </div>
+                          </td>
+                          {pFieldVisible('hsnSac') && (
+                            <td className="py-2.5 px-3 font-bold text-slate-700">9965</td>
+                          )}
+                          {pFieldVisible('lrNumber') && (
+                            <td className="py-2.5 px-3">
+                              <div className="font-bold text-blue-900">{lr.lrNumber}</div>
+                              <div className="text-[10px] text-slate-500">{lr.lrDate}</div>
+                            </td>
+                          )}
+                          <td className="py-2.5 px-3 font-semibold text-slate-800">
+                            {vehicles.find((v) => v.id === lr.vehicleId)?.registrationNumber || `#${lr.vehicleId}`}
+                          </td>
+                          <td className="py-2.5 px-3 text-right">{Number(lr.netWeight).toFixed(3)} MT</td>
+                          <td className="py-2.5 px-3 text-right">₹{lr.freightRate}</td>
+                          <td className="py-2.5 px-3 text-right font-bold text-slate-900">
+                            {formatINRDecimals(Number(lr.totalFreight))}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Tax & Total Calculation */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
+                  <div className="border border-slate-200 rounded p-3 space-y-2 bg-slate-50/60 text-xs">
+                    <div className="font-bold text-slate-800 text-[11px] uppercase border-b border-slate-200 pb-1">
+                      Remittance Bank Details for RTGS / NEFT
+                    </div>
+                    <div className="space-y-0.5 text-[11px] font-mono text-slate-700">
+                      <div>Bank Name: <strong className="text-slate-900">{branding.bankName || 'HDFC Bank'}</strong></div>
+                      <div>Account No: <strong className="text-slate-900">{branding.bankAccountNo || '50200012345678'}</strong></div>
+                      <div>IFSC Code: <strong className="text-slate-900">{branding.bankIfsc || 'HDFC0000123'}</strong></div>
+                      <div>Account Name: <strong className="text-slate-900">{erp?.activeCompany.legalName}</strong></div>
+                    </div>
+                    <div className="text-[10px] text-slate-500 pt-1">
+                      Goods Transport Agency under Section 9(3) Reverse Charge Mechanism.
+                    </div>
+                  </div>
+
+                  <div className="border border-slate-300 rounded overflow-hidden text-xs">
+                    <div className="p-3 space-y-1.5 text-slate-700 tabular-nums font-mono">
+                      {pFieldVisible('taxableAmount') && (
+                        <div className="flex justify-between">
+                          <span className="font-sans">{pFieldLabel('taxableAmount', 'Taxable Subtotal')}:</span>
+                          <span className="font-bold text-slate-900">{formatINRDecimals(taxable)}</span>
+                        </div>
+                      )}
+                      {pFieldVisible('gstAmount') && (isIntraState ? (
+                        <>
+                          <div className="flex justify-between text-slate-600">
+                            <span className="font-sans">CGST (2.5%):</span>
+                            <span>{formatINRDecimals(cgstAmount)}</span>
+                          </div>
+                          <div className="flex justify-between text-slate-600">
+                            <span className="font-sans">SGST (2.5%):</span>
+                            <span>{formatINRDecimals(sgstAmount)}</span>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex justify-between text-slate-600">
+                          <span className="font-sans">IGST (5.0%):</span>
+                          <span>{formatINRDecimals(igstAmount)}</span>
+                        </div>
+                      ))}
+                      {pFieldVisible('totalAmount') && (
+                        <div className="flex justify-between font-bold text-slate-900 border-t-2 border-slate-300 pt-2 text-base">
+                          <span className="font-sans">{pFieldLabel('totalAmount', 'Total Invoice Amount')}:</span>
+                          <span style={{ color: bPrintCfg.accentColor }}>{formatINRDecimals(totalInvoiceVal)}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Signatory Footer */}
+                <div className="pt-6 border-t-2 border-slate-300 flex justify-between items-end text-xs">
+                  <div className="text-[11px] text-slate-500 max-w-sm">
+                    {bPrintCfg.footerNote ||
+                      'This is a computer-generated GST freight tax invoice issued in accordance with Rule 46 of the CGST Rules, 2017.'}
+                  </div>
+                  {bPrintCfg.showSignature && (
+                    <div className="text-center space-y-3">
+                      <div className="font-bold text-slate-900">
+                        For {erp?.activeCompany.name}
+                      </div>
+                      {branding.signatureUrl && (
+                        <img
+                          src={branding.signatureUrl}
+                          alt="Stamp"
+                          referrerPolicy="no-referrer"
+                          className="h-12 object-contain mx-auto"
+                        />
+                      )}
+                      <div className="border-t border-slate-400 pt-1 text-[11px] text-slate-500">
+                        Authorized Signatory
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* ================= ADD LEDGER ACCOUNT MODAL ================= */}
       {showNewAccountModal && (
         <div
@@ -2685,7 +4364,7 @@ export function AccountingView() {
           onClick={() => setShowNewAccountModal(false)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 space-y-4 text-xs"
+            className="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-5 space-y-4 text-xs"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
@@ -2701,88 +4380,95 @@ export function AccountingView() {
               </button>
             </div>
             <form onSubmit={handleSaveAccount} className="space-y-3">
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Code *</label>
-                  <input
-                    required
-                    disabled={editingAccountIsSystem}
-                    value={newAcct.code}
-                    onChange={(e) => setNewAcct({ ...newAcct, code: e.target.value.toUpperCase() })}
-                    placeholder="5010"
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono disabled:bg-slate-100"
-                  />
-                </div>
-                <div className="col-span-2">
-                  <label className="block font-medium text-slate-700 mb-1">Ledger Name *</label>
-                  <input
-                    required
-                    value={newAcct.accountName}
-                    onChange={(e) => setNewAcct({ ...newAcct, accountName: e.target.value })}
-                    placeholder="ICICI Bank Current A/c"
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Account Group</label>
-                  <select
-                    value={newAcct.accountGroup}
-                    onChange={(e) => setNewAcct({ ...newAcct, accountGroup: e.target.value })}
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="Asset">Asset</option>
-                    <option value="Liability">Liability</option>
-                    <option value="Equity">Equity</option>
-                    <option value="Income">Income</option>
-                    <option value="Expense">Expense</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Sub-Type</label>
-                  <select
-                    value={newAcct.subType}
-                    onChange={(e) => setNewAcct({ ...newAcct, subType: e.target.value })}
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="Bank">Bank</option>
-                    <option value="Cash">Cash</option>
-                    <option value="Receivable">Receivable</option>
-                    <option value="Payable">Payable</option>
-                    <option value="Tax">Tax</option>
-                    <option value="DirectIncome">Direct Income</option>
-                    <option value="DirectExpense">Direct Expense</option>
-                    <option value="IndirectExpense">Indirect Expense</option>
-                    <option value="Capital">Capital</option>
-                    <option value="General">General</option>
-                  </select>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Opening Balance (₹)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={newAcct.openingBalance}
-                    onChange={(e) => setNewAcct({ ...newAcct, openingBalance: e.target.value })}
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block font-medium text-slate-700 mb-1">Opening Side</label>
-                  <select
-                    value={newAcct.openingSide}
-                    onChange={(e) => setNewAcct({ ...newAcct, openingSide: e.target.value })}
-                    className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
-                  >
-                    <option value="Dr">Debit (Dr)</option>
-                    <option value="Cr">Credit (Cr)</option>
-                  </select>
-                </div>
-              </div>
+              <DynamicFieldsGrid
+                config={editingAccountId ? coaTemplate.editConfig : coaTemplate.entryConfig}
+                customFields={acctCustomFields}
+                onCustomFieldChange={(key, val) =>
+                  setAcctCustomFields((prev) => ({ ...prev, [key]: val }))
+                }
+                renderField={({ field }) => {
+                  switch (field.key) {
+                    case 'code':
+                      return (
+                        <input
+                          required={field.required}
+                          disabled={editingAccountIsSystem}
+                          value={newAcct.code}
+                          onChange={(e) => setNewAcct({ ...newAcct, code: e.target.value.toUpperCase() })}
+                          placeholder={field.placeholder || '5010'}
+                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono disabled:bg-slate-100"
+                        />
+                      );
+                    case 'accountName':
+                      return (
+                        <input
+                          required={field.required}
+                          value={newAcct.accountName}
+                          onChange={(e) => setNewAcct({ ...newAcct, accountName: e.target.value })}
+                          placeholder={field.placeholder || 'ICICI Bank Current A/c'}
+                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
+                        />
+                      );
+                    case 'accountGroup':
+                      return (
+                        <select
+                          value={newAcct.accountGroup}
+                          onChange={(e) => setNewAcct({ ...newAcct, accountGroup: e.target.value })}
+                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
+                        >
+                          <option value="Asset">Asset</option>
+                          <option value="Liability">Liability</option>
+                          <option value="Equity">Equity</option>
+                          <option value="Income">Income</option>
+                          <option value="Expense">Expense</option>
+                        </select>
+                      );
+                    case 'subType':
+                      return (
+                        <select
+                          value={newAcct.subType}
+                          onChange={(e) => setNewAcct({ ...newAcct, subType: e.target.value })}
+                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
+                        >
+                          <option value="Bank">Bank</option>
+                          <option value="Cash">Cash</option>
+                          <option value="Receivable">Receivable</option>
+                          <option value="Payable">Payable</option>
+                          <option value="Tax">Tax</option>
+                          <option value="DirectIncome">Direct Income</option>
+                          <option value="DirectExpense">Direct Expense</option>
+                          <option value="IndirectExpense">Indirect Expense</option>
+                          <option value="Capital">Capital</option>
+                          <option value="General">General</option>
+                        </select>
+                      );
+                    case 'openingBalance':
+                      return (
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={newAcct.openingBalance}
+                          onChange={(e) => setNewAcct({ ...newAcct, openingBalance: e.target.value })}
+                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono text-right"
+                        />
+                      );
+                    case 'openingSide':
+                      return (
+                        <select
+                          value={newAcct.openingSide}
+                          onChange={(e) => setNewAcct({ ...newAcct, openingSide: e.target.value })}
+                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
+                        >
+                          <option value="Dr">Debit (Dr)</option>
+                          <option value="Cr">Credit (Cr)</option>
+                        </select>
+                      );
+                    default:
+                      return null;
+                  }
+                }}
+              />
               <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
                 <button
                   type="button"
@@ -2860,6 +4546,19 @@ export function AccountingView() {
             </div>
           </div>
         </div>
+      )}
+      {quickAddTarget && (
+        <QuickAddMasterModal
+          open={Boolean(quickAddTarget)}
+          masterKind={quickAddTarget.kind as QuickAddMasterKind}
+          initialSearchText={quickAddTarget.searchText}
+          defaultSupplierType="spare_parts"
+          defaultAccountGroup={
+            quickAddTarget.kind === 'account' ? quickAddTarget.defaultGroup || 'Expense' : 'Expense'
+          }
+          onClose={() => setQuickAddTarget(null)}
+          onCreated={handleQuickAddCreated}
+        />
       )}
     </div>
   );

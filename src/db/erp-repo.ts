@@ -6,6 +6,7 @@ import {
   consignorsConsignees,
   customers,
   dieselEntries,
+  driverVehicleAssignments,
   drivers,
   freightRates,
   lrs,
@@ -578,6 +579,7 @@ export async function seedSampleTransportData(
           openingBalance: '0.00',
           advanceBalance: '6500.00',
           assignedVehicleId: insertedVehicles[0].id,
+          vehicleAssignedFrom: '2023-05-01',
           status: 'on_trip',
         },
         {
@@ -594,6 +596,7 @@ export async function seedSampleTransportData(
           openingBalance: '2400.00',
           advanceBalance: '4000.00',
           assignedVehicleId: insertedVehicles[1].id,
+          vehicleAssignedFrom: '2023-09-10',
           status: 'on_trip',
         },
         {
@@ -610,10 +613,35 @@ export async function seedSampleTransportData(
           openingBalance: '0.00',
           advanceBalance: '5000.00',
           assignedVehicleId: insertedVehicles[2].id,
+          vehicleAssignedFrom: '2022-11-15',
           status: 'active',
         },
       ])
       .returning();
+
+    await db.insert(driverVehicleAssignments).values([
+      {
+        companyId,
+        driverId: insertedDrivers[0].id,
+        vehicleId: insertedVehicles[0].id,
+        assignedDate: '2023-05-01',
+        remarks: 'Initial vehicle assignment',
+      },
+      {
+        companyId,
+        driverId: insertedDrivers[1].id,
+        vehicleId: insertedVehicles[1].id,
+        assignedDate: '2023-09-10',
+        remarks: 'Initial vehicle assignment',
+      },
+      {
+        companyId,
+        driverId: insertedDrivers[2].id,
+        vehicleId: insertedVehicles[2].id,
+        assignedDate: '2022-11-15',
+        remarks: 'Initial vehicle assignment',
+      },
+    ]);
 
     await db.insert(referenceMasters).values([
       { companyId, masterType: 'product', name: 'Industrial Solvent (Base Oil)', code: '2710', meta: { unit: 'MT' } },

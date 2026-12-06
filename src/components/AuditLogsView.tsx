@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, Search, X } from 'lucide-react';
-import { apiRequest, exportToCsv } from '../lib/api';
+import { apiRequest, exportStructuredCsv } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 
 interface AuditRow {
@@ -70,7 +70,16 @@ export function AuditLogsView() {
         </div>
         <button
           type="button"
-          onClick={() => exportToCsv('erp_audit_logs', filtered as any[])}
+          onClick={() =>
+            exportStructuredCsv('erp_audit_logs', filtered as any[], [
+              { label: 'Timestamp', value: (r: AuditRow) => new Date(r.createdAt).toLocaleString('en-IN') },
+              { label: 'User Email', value: (r: AuditRow) => r.userEmail },
+              { label: 'Action', value: (r: AuditRow) => r.action },
+              { label: 'Module', value: (r: AuditRow) => r.entityType },
+              { label: 'Record Ref', value: (r: AuditRow) => r.entityId || '' },
+              { label: 'Summary', value: (r: AuditRow) => r.summary },
+            ])
+          }
           className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />
@@ -181,10 +190,10 @@ export function AuditLogsView() {
           onClick={() => setInspectRow(null)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-5 space-y-4"
+            className="bg-white border border-slate-200 rounded-xl max-w-xl w-full max-h-[85vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start justify-between border-b border-slate-200 pb-3">
+            <div className="px-5 py-3.5 flex items-start justify-between border-b border-slate-200">
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900">
                   {inspectRow.entityType} · {inspectRow.action}
@@ -201,22 +210,34 @@ export function AuditLogsView() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <div className="text-slate-500">Actor Email</div>
-                <div className="font-mono font-semibold text-slate-900 break-all">
-                  {inspectRow.userEmail}
+            <div className="p-5 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <div className="text-slate-500">Actor Email</div>
+                  <div className="font-mono font-semibold text-slate-900 break-all">
+                    {inspectRow.userEmail}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Record ID</div>
+                  <div className="font-mono font-semibold text-slate-900">
+                    {inspectRow.entityId || '-'}
+                  </div>
                 </div>
               </div>
-              <div>
-                <div className="text-slate-500">Record ID</div>
-                <div className="font-mono font-semibold text-slate-900">
-                  {inspectRow.entityId || '-'}
-                </div>
+              <div className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-3 text-slate-700">
+                {inspectRow.summary}
               </div>
-            </div>
-            <div className="text-xs bg-slate-50 border border-slate-200 rounded-lg p-3 text-slate-700">
-              {inspectRow.summary}
+              {inspectRow.changes && Object.keys(inspectRow.changes).length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Recorded Change Diff
+                  </div>
+                  <pre className="text-[11px] font-mono bg-slate-950 text-slate-100 rounded-lg p-3 overflow-x-auto max-h-60">
+                    {JSON.stringify(inspectRow.changes, null, 2)}
+                  </pre>
+                </div>
+              )}
             </div>
           </div>
         </div>

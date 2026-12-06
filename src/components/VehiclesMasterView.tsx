@@ -1,10 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import { apiRequest, daysUntilDate, exportToCsv } from '../lib/api';
+import { Download, Pencil, Plus, Printer, Search, Trash2, X } from 'lucide-react';
+import {
+  apiRequest,
+  CsvColumnDef,
+  daysUntilDate,
+  exportStructuredCsv,
+  formatCustomFieldCellValue,
+  getCustomFieldCsvValue,
+} from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { useFormConfig } from '../context/FormConfigContext';
 import { ConfirmModal } from './ConfirmModal';
 import { AiOcrButton, AiOcrScannerModal, OcrExtractedRecord } from './AiOcrScannerModal';
 import { SearchableSelect } from './SearchableSelect';
+import { DynamicFieldsGrid } from './DynamicFieldsGrid';
+import { DynamicPrintDocument } from './DynamicPrintDocument';
+import { downloadDynamicModulePdf } from '../lib/loading-pdf';
+import { getCompanyBranding } from '../lib/branding';
+import { QuickAddMasterModal } from './QuickAddMasterModal';
+import { ListColumnCustomizer } from './ListColumnCustomizer';
 
 export interface VehicleRow {
   id: number;
@@ -24,6 +38,7 @@ export interface VehicleRow {
   capacityMt: string;
   purchaseDate: string | null;
   status: 'running' | 'idle' | 'maintenance' | 'inactive';
+  customFields?: Record<string, unknown> | null;
 }
 
 const emptyVehicle = {
@@ -68,8 +83,25 @@ function ExpiryCell({ date }: { date: string | null }) {
   return <span className="font-mono text-slate-700">{date}</span>;
 }
 
-export function VehiclesMasterView() {
+export interface VehiclesMasterViewProps {
+  targetId?: number;
+  targetIdentifier?: string;
+  onTargetHandled?: () => void;
+}
+
+export function VehiclesMasterView({ targetId, targetIdentifier, onTargetHandled }: VehiclesMasterViewProps = {}) {
   const { erp, hasPermission } = useAuth();
+  const { getModuleConfig, getListColumns } = useFormConfig();
+  const vehicleTemplate = getModuleConfig('vehicle_master');
+  const visibleVehicleCols = useMemo(
+    () => getListColumns('vehicle_master').filter((c) => c.visible),
+    [getListColumns]
+  );
+  const branding = useMemo(
+    () => (erp?.activeCompany.id ? getCompanyBranding(erp.activeCompany.id) : {}),
+    [erp?.activeCompany.id]
+  );
+
   const [rows, setRows] = useState<VehicleRow[]>([]);
   const [vehicleTypes, setVehicleTypes] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -78,11 +110,15 @@ export function VehiclesMasterView() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState(emptyVehicle);
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VehicleRow | null>(null);
+  const [printTarget, setPrintTarget] = useState<VehicleRow | null>(null);
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrBanner, setOcrBanner] = useState<string | null>(null);
+  const [quickAddTypeOpen, setQuickAddTypeOpen] = useState(false);
+  const [quickAddTypeSearch, setQuickAddTypeSearch] = useState<string | undefined>(undefined);
 
   const loadData = useCallback(async () => {
     try {
@@ -103,6 +139,47 @@ export function VehiclesMasterView() {
   useEffect(() => {
     if (erp?.activeCompany.id) loadData();
   }, [erp?.activeCompany.id, loadData]);
+
+  const openEdit = useCallback((v: VehicleRow) => {
+    setEditingId(v.id);
+    setError(null);
+    setOcrBanner(null);
+    setCustomFields(v.customFields && typeof v.customFields === 'object' ? v.customFields : {});
+    setForm({
+      registrationNumber: v.registrationNumber,
+      vehicleType: v.vehicleType,
+      ownerName: v.ownerName,
+      ownershipType: v.ownershipType,
+      chassisNumber: v.chassisNumber || '',
+      engineNumber: v.engineNumber || '',
+      insuranceExpiry: v.insuranceExpiry || '',
+      fitnessExpiry: v.fitnessExpiry || '',
+      permitExpiry: v.permitExpiry || '',
+      pucExpiry: v.pucExpiry || '',
+      fastagId: v.fastagId || '',
+      fastagBank: v.fastagBank || 'HDFC Bank',
+      fuelType: v.fuelType,
+      capacityMt: v.capacityMt,
+      purchaseDate: v.purchaseDate || '',
+      status: v.status,
+    });
+    setDrawerOpen(true);
+  }, []);
+
+  // Auto-open target vehicle when passed via prop or event
+  useEffect(() => {
+    if ((targetId || targetIdentifier) && rows.length > 0) {
+      const match = rows.find(
+        (r) =>
+          (targetId && r.id === targetId) ||
+          (targetIdentifier && r.registrationNumber.toUpperCase() === targetIdentifier.toUpperCase())
+      );
+      if (match) {
+        openEdit(match);
+        onTargetHandled?.();
+      }
+    }
+  }, [targetId, targetIdentifier, rows, openEdit, onTargetHandled]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -127,6 +204,7 @@ export function VehiclesMasterView() {
     setEditingId(null);
     setError(null);
     setOcrBanner(null);
+    setCustomFields({});
     setForm({
       ...emptyVehicle,
       ownerName: erp?.activeCompany.name || '',
@@ -135,30 +213,7 @@ export function VehiclesMasterView() {
     setDrawerOpen(true);
   };
 
-  const openEdit = (v: VehicleRow) => {
-    setEditingId(v.id);
-    setError(null);
-    setOcrBanner(null);
-    setForm({
-      registrationNumber: v.registrationNumber,
-      vehicleType: v.vehicleType,
-      ownerName: v.ownerName,
-      ownershipType: v.ownershipType,
-      chassisNumber: v.chassisNumber || '',
-      engineNumber: v.engineNumber || '',
-      insuranceExpiry: v.insuranceExpiry || '',
-      fitnessExpiry: v.fitnessExpiry || '',
-      permitExpiry: v.permitExpiry || '',
-      pucExpiry: v.pucExpiry || '',
-      fastagId: v.fastagId || '',
-      fastagBank: v.fastagBank || 'HDFC Bank',
-      fuelType: v.fuelType,
-      capacityMt: v.capacityMt,
-      purchaseDate: v.purchaseDate || '',
-      status: v.status,
-    });
-    setDrawerOpen(true);
-  };
+
 
   const applyOcrVehicle = (rec: OcrExtractedRecord) => {
     const f = rec.fields || {};
@@ -202,10 +257,11 @@ export function VehiclesMasterView() {
     try {
       setSaving(true);
       setError(null);
+      const payload = { ...form, customFields };
       if (editingId) {
-        await apiRequest(`/api/masters/vehicles/${editingId}`, { method: 'PUT', body: form });
+        await apiRequest(`/api/masters/vehicles/${editingId}`, { method: 'PUT', body: payload });
       } else {
-        await apiRequest('/api/masters/vehicles', { method: 'POST', body: form });
+        await apiRequest('/api/masters/vehicles', { method: 'POST', body: payload });
       }
       setDrawerOpen(false);
       await loadData();
@@ -231,6 +287,61 @@ export function VehiclesMasterView() {
     }
   };
 
+  const handleExportVehiclesCsv = () => {
+    const csvCols: CsvColumnDef<VehicleRow>[] = [];
+    for (const col of visibleVehicleCols) {
+      switch (col.key) {
+        case 'registrationNumber':
+          csvCols.push(
+            { label: 'Vehicle Reg. No.', value: (v) => v.registrationNumber },
+            { label: 'Vehicle Type', value: (v) => v.vehicleType }
+          );
+          break;
+        case 'ownerCapacity':
+          csvCols.push(
+            { label: 'Owner Name', value: (v) => v.ownerName },
+            { label: 'Ownership Type', value: (v) => v.ownershipType.replace(/_/g, ' ') },
+            { label: 'Capacity (MT)', value: (v) => Number(v.capacityMt).toFixed(1) }
+          );
+          break;
+        case 'insuranceExpiry':
+          csvCols.push({ label: col.label, value: (v) => v.insuranceExpiry || '' });
+          break;
+        case 'fitnessExpiry':
+          csvCols.push({ label: col.label, value: (v) => v.fitnessExpiry || '' });
+          break;
+        case 'permitPuc':
+          csvCols.push(
+            { label: 'Permit Expiry', value: (v) => v.permitExpiry || '' },
+            { label: 'PUC Expiry', value: (v) => v.pucExpiry || '' }
+          );
+          break;
+        case 'fastag':
+          csvCols.push(
+            { label: 'FASTag ID', value: (v) => v.fastagId || '' },
+            { label: 'FASTag Bank', value: (v) => v.fastagBank || '' }
+          );
+          break;
+        case 'fuelType':
+          csvCols.push({ label: col.label, value: (v) => v.fuelType.toUpperCase() });
+          break;
+        case 'status':
+          csvCols.push({ label: col.label, value: (v) => v.status });
+          break;
+        default:
+          if (col.isCustom || col.key.startsWith('cf_')) {
+            csvCols.push({
+              key: col.key,
+              label: col.label,
+              value: (v) => getCustomFieldCsvValue(v.customFields, col.key),
+            });
+          }
+          break;
+      }
+    }
+    exportStructuredCsv('vehicle_master', filtered as any[], csvCols as any[]);
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -241,9 +352,10 @@ export function VehiclesMasterView() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <ListColumnCustomizer moduleKey="vehicle_master" />
           <button
             type="button"
-            onClick={() => exportToCsv('vehicle_master', filtered as any[])}
+            onClick={handleExportVehiclesCsv}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
@@ -314,60 +426,146 @@ export function VehiclesMasterView() {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                <th className="py-2.5 px-4">Vehicle Reg. No</th>
-                <th className="py-2.5 px-3">Owner / Capacity</th>
-                <th className="py-2.5 px-3">Insurance</th>
-                <th className="py-2.5 px-3">Fitness</th>
-                <th className="py-2.5 px-3">Permit / PUC</th>
-                <th className="py-2.5 px-3">FASTag</th>
-                <th className="py-2.5 px-3">Status</th>
+                {visibleVehicleCols.map((col, idx) => (
+                  <th
+                    key={col.key}
+                    className={`py-2.5 ${idx === 0 ? 'px-4' : 'px-3'} ${
+                      col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
+                    }`}
+                  >
+                    {col.label}
+                  </th>
+                ))}
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {loading ? (
-                <tr><td colSpan={8} className="py-8 text-center text-slate-400">Loading fleet...</td></tr>
+                <tr>
+                  <td colSpan={visibleVehicleCols.length + 1} className="py-8 text-center text-slate-400">
+                    Loading fleet...
+                  </td>
+                </tr>
               ) : filtered.length === 0 ? (
-                <tr><td colSpan={8} className="py-10 text-center text-slate-500">No vehicles registered yet.</td></tr>
+                <tr>
+                  <td colSpan={visibleVehicleCols.length + 1} className="py-10 text-center text-slate-500">
+                    No vehicles registered yet.
+                  </td>
+                </tr>
               ) : (
-                filtered.map((v) => (
-                  <tr key={v.id} className="hover:bg-slate-50/80">
-                    <td className="py-2.5 px-4">
-                      <div className="font-mono font-semibold text-slate-900">{v.registrationNumber}</div>
-                      <div className="text-slate-500">{v.vehicleType}</div>
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="text-slate-800">{v.ownerName}</div>
-                      <div className="text-slate-500 capitalize">
-                        {v.ownershipType.replace('_', ' ')} · {Number(v.capacityMt).toFixed(1)} MT · {v.fuelType}
-                      </div>
-                    </td>
-                    <td className="py-2.5 px-3"><ExpiryCell date={v.insuranceExpiry} /></td>
-                    <td className="py-2.5 px-3"><ExpiryCell date={v.fitnessExpiry} /></td>
-                    <td className="py-2.5 px-3 space-y-0.5">
-                      <div className="flex items-center gap-1"><span className="text-slate-400">P:</span><ExpiryCell date={v.permitExpiry} /></div>
-                      <div className="flex items-center gap-1"><span className="text-slate-400">PUC:</span><ExpiryCell date={v.pucExpiry} /></div>
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <div className="font-mono text-slate-800">{v.fastagId || '-'}</div>
-                      <div className="text-slate-500">{v.fastagBank || 'HDFC Bank'}</div>
-                    </td>
-                    <td className="py-2.5 px-3 capitalize font-medium">
-                      <span
-                        className={
-                          v.status === 'running'
-                            ? 'text-emerald-700'
-                            : v.status === 'maintenance'
-                            ? 'text-amber-700'
-                            : v.status === 'inactive'
-                            ? 'text-slate-400'
-                            : 'text-slate-700'
-                        }
+                filtered.map((v) => {
+                  const renderVehicleCell = (col: (typeof visibleVehicleCols)[number], idx: number) => {
+                    const colKey = col.key;
+                    const pad = idx === 0 ? 'px-4' : 'px-3';
+                    switch (colKey) {
+                      case 'registrationNumber':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <button
+                              type="button"
+                              onClick={() => openEdit(v)}
+                              className="font-mono font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
+                              title={`Click to edit vehicle ${v.registrationNumber}`}
+                            >
+                              {v.registrationNumber}
+                            </button>
+                            <div className="text-slate-500">{v.vehicleType}</div>
+                          </td>
+                        );
+                      case 'ownerCapacity':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <div className="text-slate-800">{v.ownerName}</div>
+                            <div className="text-slate-500 capitalize">
+                              {v.ownershipType.replace('_', ' ')} · {Number(v.capacityMt).toFixed(1)} MT · {v.fuelType}
+                            </div>
+                          </td>
+                        );
+                      case 'insuranceExpiry':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <ExpiryCell date={v.insuranceExpiry} />
+                          </td>
+                        );
+                      case 'fitnessExpiry':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <ExpiryCell date={v.fitnessExpiry} />
+                          </td>
+                        );
+                      case 'permitPuc':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} space-y-0.5`}>
+                            <div className="flex items-center gap-1">
+                              <span className="text-slate-400">P:</span>
+                              <ExpiryCell date={v.permitExpiry} />
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <span className="text-slate-400">PUC:</span>
+                              <ExpiryCell date={v.pucExpiry} />
+                            </div>
+                          </td>
+                        );
+                      case 'fastag':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <div className="font-mono text-slate-800">{v.fastagId || '-'}</div>
+                            <div className="text-slate-500">{v.fastagBank || 'HDFC Bank'}</div>
+                          </td>
+                        );
+                      case 'fuelType':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} uppercase font-mono text-slate-700`}>
+                            {v.fuelType}
+                          </td>
+                        );
+                      case 'status':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} capitalize font-medium`}>
+                            <span
+                              className={
+                                v.status === 'running'
+                                  ? 'text-emerald-700'
+                                  : v.status === 'maintenance'
+                                  ? 'text-amber-700'
+                                  : v.status === 'inactive'
+                                  ? 'text-slate-400'
+                                  : 'text-slate-700'
+                              }
+                            >
+                              {v.status}
+                            </span>
+                          </td>
+                        );
+                      default:
+                        return (
+                          <td
+                            key={colKey}
+                            className={`py-2.5 ${pad} text-slate-700 ${
+                              col.align === 'right'
+                                ? 'text-right font-mono tabular-nums'
+                                : col.align === 'center'
+                                ? 'text-center'
+                                : ''
+                            }`}
+                          >
+                            {formatCustomFieldCellValue(v.customFields?.[colKey])}
+                          </td>
+                        );
+                    }
+                  };
+                  return (
+                    <tr key={v.id} className="hover:bg-slate-50/80">
+                      {visibleVehicleCols.map((col, idx) => renderVehicleCell(col, idx))}
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setPrintTarget(v)}
+                        title={`Print ${v.registrationNumber} profile`}
+                        className="p-1.5 text-slate-500 hover:text-indigo-700 cursor-pointer"
                       >
-                        {v.status}
-                      </span>
-                    </td>
-                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <Printer className="w-3.5 h-3.5" />
+                      </button>
                       {hasPermission('masters.write') && (
                         <button type="button" onClick={() => openEdit(v)} className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer">
                           <Pencil className="w-3.5 h-3.5" />
@@ -380,7 +578,8 @@ export function VehiclesMasterView() {
                       )}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -411,96 +610,193 @@ export function VehiclesMasterView() {
             )}
             {error && <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>}
             <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Registration Number *</label>
-                  <input
-                    required
-                    value={form.registrationNumber}
-                    onChange={(e) => setForm({ ...form, registrationNumber: e.target.value.toUpperCase() })}
-                    placeholder="MH-46-BB-4821"
-                    className="w-full px-3 py-2 text-xs font-mono uppercase rounded-md border border-slate-300"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Vehicle Type *</label>
-                  <SearchableSelect
-                    required
-                    allowCustom
-                    options={vehicleTypeOptions}
-                    value={form.vehicleType}
-                    onChange={(val) => setForm({ ...form, vehicleType: val })}
-                    placeholder="Select or type vehicle type..."
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Owner Name *</label>
-                  <input required value={form.ownerName} onChange={(e) => setForm({ ...form, ownerName: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Ownership Type</label>
-                  <select value={form.ownershipType} onChange={(e) => setForm({ ...form, ownershipType: e.target.value as any })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300">
-                    <option value="owned">Company Owned</option>
-                    <option value="attached">Attached Owner</option>
-                    <option value="market_hired">Market Hired</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Chassis Number</label>
-                  <input value={form.chassisNumber} onChange={(e) => setForm({ ...form, chassisNumber: e.target.value.toUpperCase() })} className="w-full px-3 py-2 text-xs font-mono uppercase rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Engine Number</label>
-                  <input value={form.engineNumber} onChange={(e) => setForm({ ...form, engineNumber: e.target.value.toUpperCase() })} className="w-full px-3 py-2 text-xs font-mono uppercase rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Insurance Expiry</label>
-                  <input type="date" value={form.insuranceExpiry} onChange={(e) => setForm({ ...form, insuranceExpiry: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Fitness Expiry</label>
-                  <input type="date" value={form.fitnessExpiry} onChange={(e) => setForm({ ...form, fitnessExpiry: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Permit Expiry</label>
-                  <input type="date" value={form.permitExpiry} onChange={(e) => setForm({ ...form, permitExpiry: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">PUC Expiry</label>
-                  <input type="date" value={form.pucExpiry} onChange={(e) => setForm({ ...form, pucExpiry: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">FASTag ID / Wallet Ref</label>
-                  <input value={form.fastagId} onChange={(e) => setForm({ ...form, fastagId: e.target.value })} placeholder="HDFC-FT-904821" className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">FASTag Bank</label>
-                  <input value={form.fastagBank} onChange={(e) => setForm({ ...form, fastagBank: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Capacity (MT) & Fuel</label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input type="number" step="0.1" value={form.capacityMt} onChange={(e) => setForm({ ...form, capacityMt: e.target.value })} className="px-2 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                    <select value={form.fuelType} onChange={(e) => setForm({ ...form, fuelType: e.target.value as any })} className="px-2 py-2 text-xs rounded-md border border-slate-300">
-                      <option value="diesel">Diesel</option>
-                      <option value="cng">CNG</option>
-                      <option value="electric">Electric</option>
-                    </select>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Purchase Date & Status</label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input type="date" value={form.purchaseDate} onChange={(e) => setForm({ ...form, purchaseDate: e.target.value })} className="px-2 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                    <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as any })} className="px-2 py-2 text-xs rounded-md border border-slate-300">
-                      <option value="running">Running</option>
-                      <option value="idle">Idle</option>
-                      <option value="maintenance">Maintenance</option>
-                      <option value="inactive">Inactive</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
+              <DynamicFieldsGrid
+                config={editingId ? vehicleTemplate.editConfig : vehicleTemplate.entryConfig}
+                customFields={customFields}
+                onCustomFieldChange={(key, val) => setCustomFields((prev) => ({ ...prev, [key]: val }))}
+                renderField={({ field, inputClassName, style }) => {
+                  switch (field.key) {
+                    case 'registrationNumber':
+                      return (
+                        <input
+                          required={field.required}
+                          value={form.registrationNumber}
+                          onChange={(e) => setForm({ ...form, registrationNumber: e.target.value.toUpperCase() })}
+                          placeholder={field.placeholder || 'MH-46-BB-4821'}
+                          style={style}
+                          className={`${inputClassName} font-mono uppercase`}
+                        />
+                      );
+                    case 'vehicleType':
+                      return (
+                        <SearchableSelect
+                          required={field.required}
+                          allowCustom
+                          options={vehicleTypeOptions}
+                          value={form.vehicleType}
+                          onChange={(val) => setForm({ ...form, vehicleType: val })}
+                          placeholder="Select or type vehicle type..."
+                          canQuickAdd={hasPermission('masters.write')}
+                          onQuickAdd={(q) => {
+                            setQuickAddTypeSearch(q);
+                            setQuickAddTypeOpen(true);
+                          }}
+                          quickAddTitle="Quick Add Vehicle Type"
+                        />
+                      );
+                    case 'ownerName':
+                      return (
+                        <input
+                          required={field.required}
+                          value={form.ownerName}
+                          onChange={(e) => setForm({ ...form, ownerName: e.target.value })}
+                          style={style}
+                          className={inputClassName}
+                        />
+                      );
+                    case 'ownershipType':
+                      return (
+                        <select
+                          value={form.ownershipType}
+                          onChange={(e) => setForm({ ...form, ownershipType: e.target.value as any })}
+                          style={style}
+                          className={inputClassName}
+                        >
+                          <option value="owned">Company Owned</option>
+                          <option value="attached">Attached Owner</option>
+                          <option value="market_hired">Market Hired</option>
+                        </select>
+                      );
+                    case 'chassisNumber':
+                      return (
+                        <input
+                          value={form.chassisNumber}
+                          onChange={(e) => setForm({ ...form, chassisNumber: e.target.value.toUpperCase() })}
+                          style={style}
+                          className={`${inputClassName} font-mono uppercase`}
+                        />
+                      );
+                    case 'engineNumber':
+                      return (
+                        <input
+                          value={form.engineNumber}
+                          onChange={(e) => setForm({ ...form, engineNumber: e.target.value.toUpperCase() })}
+                          style={style}
+                          className={`${inputClassName} font-mono uppercase`}
+                        />
+                      );
+                    case 'insuranceExpiry':
+                      return (
+                        <input
+                          type="date"
+                          value={form.insuranceExpiry}
+                          onChange={(e) => setForm({ ...form, insuranceExpiry: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'fitnessExpiry':
+                      return (
+                        <input
+                          type="date"
+                          value={form.fitnessExpiry}
+                          onChange={(e) => setForm({ ...form, fitnessExpiry: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'permitExpiry':
+                      return (
+                        <input
+                          type="date"
+                          value={form.permitExpiry}
+                          onChange={(e) => setForm({ ...form, permitExpiry: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'pucExpiry':
+                      return (
+                        <input
+                          type="date"
+                          value={form.pucExpiry}
+                          onChange={(e) => setForm({ ...form, pucExpiry: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'fastagId':
+                      return (
+                        <input
+                          value={form.fastagId}
+                          onChange={(e) => setForm({ ...form, fastagId: e.target.value })}
+                          placeholder="HDFC-FT-904821"
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'fastagBank':
+                      return (
+                        <input
+                          value={form.fastagBank}
+                          onChange={(e) => setForm({ ...form, fastagBank: e.target.value })}
+                          style={style}
+                          className={inputClassName}
+                        />
+                      );
+                    case 'capacityMt':
+                      return (
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={form.capacityMt}
+                          onChange={(e) => setForm({ ...form, capacityMt: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'fuelType':
+                      return (
+                        <select
+                          value={form.fuelType}
+                          onChange={(e) => setForm({ ...form, fuelType: e.target.value as any })}
+                          style={style}
+                          className={inputClassName}
+                        >
+                          <option value="diesel">Diesel</option>
+                          <option value="cng">CNG</option>
+                          <option value="electric">Electric</option>
+                        </select>
+                      );
+                    case 'purchaseDate':
+                      return (
+                        <input
+                          type="date"
+                          value={form.purchaseDate}
+                          onChange={(e) => setForm({ ...form, purchaseDate: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'status':
+                      return (
+                        <select
+                          value={form.status}
+                          onChange={(e) => setForm({ ...form, status: e.target.value as any })}
+                          style={style}
+                          className={inputClassName}
+                        >
+                          <option value="running">Running</option>
+                          <option value="idle">Idle</option>
+                          <option value="maintenance">Maintenance</option>
+                          <option value="inactive">Inactive</option>
+                        </select>
+                      );
+                    default:
+                      return null;
+                  }
+                }}
+              />
               <div className="pt-4 border-t border-slate-200 flex justify-end gap-2">
                 <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">Cancel</button>
                 <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
@@ -508,6 +804,99 @@ export function VehiclesMasterView() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {printTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setPrintTarget(null)}
+        >
+          <div
+            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full my-auto shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between no-print">
+              <span className="font-semibold text-xs">
+                Vehicle Profile Print — {printTarget.registrationNumber}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadDynamicModulePdf({
+                      companyName: erp?.activeCompany.name || 'Transport Company',
+                      companyAddress: [erp?.activeCompany.address, erp?.activeCompany.city, erp?.activeCompany.state]
+                        .filter(Boolean)
+                        .join(', '),
+                      companyGstin: erp?.activeCompany.gstin,
+                      companyPhone: erp?.activeCompany.phone,
+                      refBadge: printTarget.registrationNumber,
+                      values: {
+                        registrationNumber: printTarget.registrationNumber,
+                        vehicleType: printTarget.vehicleType,
+                        ownerName: printTarget.ownerName,
+                        ownershipType: printTarget.ownershipType.replace('_', ' '),
+                        capacityMt: printTarget.capacityMt,
+                        status: printTarget.status,
+                        insuranceExpiry: printTarget.insuranceExpiry || '-',
+                        fitnessExpiry: printTarget.fitnessExpiry || '-',
+                        permitExpiry: printTarget.permitExpiry || '-',
+                        pucExpiry: printTarget.pucExpiry || '-',
+                        fastagId: printTarget.fastagId || '-',
+                        fastagBank: printTarget.fastagBank || '-',
+                      },
+                      customFields: printTarget.customFields || {},
+                      printConfig: vehicleTemplate.printConfig,
+                      fileName: `Vehicle_${printTarget.registrationNumber}.pdf`,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintTarget(null)}
+                  className="p-1 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-5 bg-slate-100 print:p-0 print:bg-white">
+              <DynamicPrintDocument
+                printConfig={vehicleTemplate.printConfig}
+                company={erp?.activeCompany}
+                logoUrl={branding.logoUrl}
+                signatureUrl={branding.signatureUrl}
+                values={{
+                  registrationNumber: printTarget.registrationNumber,
+                  vehicleType: printTarget.vehicleType,
+                  ownerName: printTarget.ownerName,
+                  ownershipType: printTarget.ownershipType.replace('_', ' '),
+                  capacityMt: printTarget.capacityMt,
+                  status: printTarget.status,
+                  insuranceExpiry: printTarget.insuranceExpiry || '-',
+                  fitnessExpiry: printTarget.fitnessExpiry || '-',
+                  permitExpiry: printTarget.permitExpiry || '-',
+                  pucExpiry: printTarget.pucExpiry || '-',
+                  fastagId: printTarget.fastagId || '-',
+                  fastagBank: printTarget.fastagBank || '-',
+                }}
+                customFields={printTarget.customFields || {}}
+              />
+            </div>
           </div>
         </div>
       )}
@@ -528,6 +917,19 @@ export function VehiclesMasterView() {
         subtitle="Upload RC book, insurance policy, fitness or permit PDFs/photos to auto-fill vehicle compliance details."
         onClose={() => setOcrOpen(false)}
         onApplyRecord={applyOcrVehicle}
+      />
+
+      <QuickAddMasterModal
+        open={quickAddTypeOpen}
+        masterKind="reference"
+        defaultReferenceType="vehicle_type"
+        initialSearchText={quickAddTypeSearch}
+        onClose={() => setQuickAddTypeOpen(false)}
+        onCreated={(created: { name: string }) => {
+          if (!created?.name) return;
+          setVehicleTypes((prev) => (prev.includes(created.name) ? prev : [...prev, created.name]));
+          setForm((prev) => ({ ...prev, vehicleType: created.name }));
+        }}
       />
     </div>
   );

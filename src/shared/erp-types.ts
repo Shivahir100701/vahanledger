@@ -115,13 +115,14 @@ export const ROLE_DEFINITIONS: Record<
 };
 
 export const REFERENCE_MASTER_TYPES = [
-  { key: 'product', label: 'Products & Commodities', codeLabel: 'HSN / Code' },
-  { key: 'station', label: 'Stations / Cities', codeLabel: 'Station Code' },
-  { key: 'loading_location', label: 'Loading Locations / Terminals', codeLabel: 'Terminal Code' },
-  { key: 'unloading_location', label: 'Unloading Locations / Yards', codeLabel: 'Yard Code' },
-  { key: 'pump', label: 'Diesel Pumps', codeLabel: 'Pump Code' },
+  { key: 'pump', label: 'Pump Master', codeLabel: 'Pump Code' },
+  { key: 'station', label: 'Station Master', codeLabel: 'Station Code' },
+  { key: 'product', label: 'Product Master', codeLabel: 'HSN / Code' },
+  { key: 'terminal', label: 'Terminal Master', codeLabel: 'Terminal Code' },
+  { key: 'tank', label: 'Tank Master', codeLabel: 'Tank Code' },
+  { key: 'loading_location', label: 'Loading Yards', codeLabel: 'Yard Code' },
+  { key: 'unloading_location', label: 'Unloading Yards', codeLabel: 'Yard Code' },
   { key: 'bank', label: 'Company Banks', codeLabel: 'IFSC / Branch' },
-  { key: 'account', label: 'Chart of Accounts', codeLabel: 'Account Group' },
   { key: 'expense_category', label: 'Expense Categories', codeLabel: 'Ledger Code' },
   { key: 'vehicle_type', label: 'Vehicle Types', codeLabel: 'Axle / Specs' },
   { key: 'gst_rate', label: 'GST Rates (SAC)', codeLabel: 'Rate %' },
@@ -169,3 +170,74 @@ export const INDIAN_STATES = [
   'Uttarakhand',
   'West Bengal',
 ];
+
+export const ERP_TAB_PERMISSIONS: Record<string, PermissionKey> = {
+  dashboard: 'dashboard.view',
+  ai_assistant: 'ai.use',
+  customers: 'masters.view',
+  suppliers: 'masters.view',
+  vehicles: 'masters.view',
+  drivers: 'masters.view',
+  other_masters: 'masters.view',
+  lrs: 'operations.view',
+  diesel: 'operations.view',
+  accounting: 'finance.view',
+  company: 'company.manage',
+  form_config: 'company.manage',
+  users: 'users.manage',
+  audit: 'audit.view',
+};
+
+export const ERP_TAB_ORDER = [
+  'dashboard',
+  'lrs',
+  'diesel',
+  'customers',
+  'suppliers',
+  'vehicles',
+  'drivers',
+  'other_masters',
+  'accounting',
+  'ai_assistant',
+  'company',
+  'form_config',
+  'users',
+  'audit',
+] as const;
+
+export function isCompanyOwnerRole(
+  activeRole?: RoleKey | string | null,
+  isSuperAdmin?: boolean | null
+): boolean {
+  return Boolean(isSuperAdmin || activeRole === 'company_owner');
+}
+
+export function hasTabAccess(
+  tabId: string,
+  hasPermission: (p: PermissionKey) => boolean,
+  options?: { isOwner?: boolean; customModuleKeys?: Set<string> }
+): boolean {
+  if (tabId === 'developer_tools') {
+    return Boolean(options?.isOwner);
+  }
+  if (tabId.startsWith('custom:')) {
+    const key = tabId.slice('custom:'.length);
+    return Boolean(options?.customModuleKeys?.has(key));
+  }
+  const required = ERP_TAB_PERMISSIONS[tabId];
+  if (!required) return false;
+  return hasPermission(required);
+}
+
+export function getFirstAllowedTab(
+  hasPermission: (p: PermissionKey) => boolean,
+  options?: { isOwner?: boolean; customModuleKeys?: Set<string> }
+): string {
+  for (const tab of ERP_TAB_ORDER) {
+    if (hasTabAccess(tab, hasPermission, options)) {
+      return tab;
+    }
+  }
+  return 'dashboard';
+}
+

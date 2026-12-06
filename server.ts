@@ -13,6 +13,7 @@ import {
   customers,
   dieselEntries,
   drivers,
+  formConfigs,
   freightRates,
   lrs,
   purchaseBillItems,
@@ -40,8 +41,11 @@ import { AuthRequest, requireAuth, requirePermission } from './src/middleware/au
 import { mastersRouter } from './src/server/routes-masters.ts';
 import { opsRouter } from './src/server/routes-ops.ts';
 import { accountingRouter } from './src/server/routes-accounting.ts';
+import { formConfigRouter } from './src/server/routes-form-configs.ts';
+import { devToolsRouter } from './src/server/routes-dev-tools.ts';
+import { customModulesRouter } from './src/server/routes-custom-modules.ts';
 import { runErpBusinessAssistant } from './src/server/ai-analyst.ts';
-import { extractDocumentsWithOcr, GeminiUpstreamError } from './src/server/ai-ocr.ts';
+import { extractDocumentsWithOcr, GeminiUpstreamError, recordOcrMasterMapping } from './src/server/ai-ocr.ts';
 import { ROLE_DEFINITIONS, RoleKey } from './src/shared/erp-types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -243,6 +247,7 @@ app.get('/api/companies/backup/export', requireAuth, requirePermission('company.
       pbRows,
       pbItemRows,
       pbPayRows,
+      fcRows,
     ] = await Promise.all([
       db.select().from(companies).where(eq(companies.id, cid)).limit(1),
       db.select().from(workflowConfigs).where(eq(workflowConfigs.companyId, cid)),
@@ -262,6 +267,7 @@ app.get('/api/companies/backup/export', requireAuth, requirePermission('company.
       db.select().from(purchaseBills).where(eq(purchaseBills.companyId, cid)),
       db.select().from(purchaseBillItems).where(eq(purchaseBillItems.companyId, cid)),
       db.select().from(purchaseBillPayments).where(eq(purchaseBillPayments.companyId, cid)),
+      db.select().from(formConfigs).where(eq(formConfigs.companyId, cid)),
     ]);
 
     await logAudit({
@@ -295,6 +301,7 @@ app.get('/api/companies/backup/export', requireAuth, requirePermission('company.
       purchaseBills: pbRows,
       purchaseBillItems: pbItemRows,
       purchaseBillPayments: pbPayRows,
+      formConfigs: fcRows,
     });
   } catch (error) {
     console.error('[API /companies/backup/export] Error:', error);
@@ -752,6 +759,41 @@ app.post('/api/ai/ocr', requireAuth, requirePermission('ai.use'), async (req: Au
   }
 });
 
+app.post('/api/ai/ocr/learn-mapping', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const schema = z.object({
+      mappings: z
+        .array(
+          z.object({
+            masterType: z.string().trim().min(1).max(40),
+            rawText: z.string().trim().min(2).max(200),
+            masterId: z.coerce.number().int().positive().optional().nullable(),
+            masterLabel: z.string().trim().min(1).max(200),
+          })
+        )
+        .min(1)
+        .max(20),
+    });
+    const data = schema.parse(req.body);
+    for (const m of data.mappings) {
+      await recordOcrMasterMapping({
+        companyId: req.companyId!,
+        masterType: m.masterType,
+        rawText: m.rawText,
+        masterId: m.masterId ?? null,
+        masterLabel: m.masterLabel,
+      });
+    }
+    res.json({ ok: true, learned: data.mappings.length });
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return res.status(400).json({ error: 'Invalid OCR mapping payload' });
+    }
+    console.error('[API /ai/ocr/learn-mapping] Error:', error);
+    res.status(500).json({ error: 'Failed to save OCR mapping memory' });
+  }
+});
+
 // ==================== GLOBAL ERP SEARCH ====================
 app.get('/api/search', requireAuth, async (req: AuthRequest, res) => {
   try {
@@ -841,6 +883,9 @@ app.get('/api/audit-logs', requireAuth, requirePermission('audit.view'), async (
 app.use('/api/masters', requireAuth, mastersRouter);
 app.use('/api/operations', requireAuth, opsRouter);
 app.use('/api/accounting', requireAuth, accountingRouter);
+app.use('/api/form-configs', requireAuth, formConfigRouter);
+app.use('/api/dev-tools', requireAuth, devToolsRouter);
+app.use('/api/custom-modules', requireAuth, customModulesRouter);
 
 // API 404 fallback
 app.use('/api', (_req, res) => {

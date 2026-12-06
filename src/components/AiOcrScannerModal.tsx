@@ -7,6 +7,8 @@ import {
   FileImage,
   FileText,
   Loader2,
+  Maximize2,
+  Minimize2,
   RefreshCw,
   ScanLine,
   Sparkles,
@@ -15,6 +17,8 @@ import {
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { SearchableSelect, SelectOption } from './SearchableSelect';
+import { resolveBillingCustomerFromConsignor } from '../lib/master-matcher';
 
 export type OcrModuleKey =
   | 'lr'
@@ -26,13 +30,24 @@ export type OcrModuleKey =
   | 'customer'
   | 'supplier';
 
+export interface OcrMasterCandidate {
+  id?: number;
+  value: string;
+  label: string;
+  subLabel?: string;
+  score: number;
+  matchType: 'exact' | 'history' | 'similar';
+}
+
 export interface OcrMasterMatch {
   id?: number;
   value: string;
   label: string;
   rawExtracted: string;
   score: number;
-  matchType: 'exact' | 'similar';
+  matchType: 'exact' | 'history' | 'similar';
+  status?: 'exact' | 'high_confidence' | 'ambiguous' | 'suggested' | 'unmatched';
+  candidates?: OcrMasterCandidate[];
 }
 
 export interface OcrExtractedRecord {
@@ -54,6 +69,27 @@ export interface OcrSourceFilePayload {
   dataBase64: string;
 }
 
+export interface OcrMasterCatalog {
+  vehicles?: SelectOption[];
+  consignors?: SelectOption[];
+  consignees?: SelectOption[];
+  customers?: SelectOption[];
+  products?: SelectOption[];
+  stations?: SelectOption[];
+  rawCustomers?: Array<{
+    id: number;
+    customerName: string;
+    companyName?: string | null;
+    gstin?: string | null;
+  }>;
+  rawParties?: Array<{
+    id: number;
+    name: string;
+    gstin?: string | null;
+    linkedCustomerId?: number | null;
+  }>;
+}
+
 interface LocalSelectedFile {
   id: string;
   fileName: string;
@@ -66,25 +102,31 @@ interface FieldSpec {
   key: string;
   label: string;
   type?: 'text' | 'number' | 'date';
+  masterKey?: 'vehicle' | 'consignor' | 'consignee' | 'customer' | 'product' | 'loadingStation' | 'destinationStation';
+  masterIdKey?: string;
+  allowCustom?: boolean;
 }
 
 const MODULE_FIELD_SPECS: Record<OcrModuleKey, FieldSpec[]> = {
   lr: [
     { key: 'lrNumber', label: 'LR Number' },
     { key: 'lrDate', label: 'LR Date', type: 'date' },
-    { key: 'vehicleNumber', label: 'Vehicle Reg. No' },
-    { key: 'driverName', label: 'Driver Name' },
-    { key: 'customerName', label: 'Billing Customer' },
-    { key: 'consignorName', label: 'Consignor (Sender)' },
-    { key: 'consigneeName', label: 'Consignee (Receiver)' },
-    { key: 'productName', label: 'Product / Cargo' },
-    { key: 'loadingStation', label: 'Loading Station' },
-    { key: 'destinationStation', label: 'Destination Station' },
+    { key: 'consignorName', label: 'Consignor (Sender)', masterKey: 'consignor', masterIdKey: 'consignorId' },
+    { key: 'consigneeName', label: 'Consignee (Receiver)', masterKey: 'consignee', masterIdKey: 'consigneeId' },
+    { key: 'customerName', label: 'Billing Customer', masterKey: 'customer', masterIdKey: 'customerId' },
+    { key: 'vehicleNumber', label: 'Vehicle Reg. No', masterKey: 'vehicle', masterIdKey: 'vehicleId' },
+    { key: 'driverName', label: 'Driver Name (from Master)' },
+    { key: 'loadingStation', label: 'From Station', masterKey: 'loadingStation', allowCustom: true },
+    { key: 'destinationStation', label: 'To Station', masterKey: 'destinationStation', allowCustom: true },
+    { key: 'productName', label: 'Product / Material', masterKey: 'product', allowCustom: true },
     { key: 'grossWeight', label: 'Gross Weight (MT)', type: 'number' },
     { key: 'tareWeight', label: 'Tare Weight (MT)', type: 'number' },
     { key: 'netWeight', label: 'Net Weight (MT)', type: 'number' },
+    { key: 'vesselDetails', label: 'Vessel No.' },
+    { key: 'freightOrderNumber', label: 'FO No.' },
+    { key: 'tankNumber', label: 'Tank No.' },
+    { key: 'billOfEntry', label: 'BE No.' },
     { key: 'freightRate', label: 'Freight Rate (₹)', type: 'number' },
-    { key: 'gstRate', label: 'GST %', type: 'number' },
     { key: 'poNumber', label: 'PO Number' },
     { key: 'gatePassNumber', label: 'Gate Pass No' },
     { key: 'remarks', label: 'Remarks' },
@@ -194,6 +236,7 @@ export function AiOcrScannerModal({
   module,
   title,
   subtitle,
+  masterCatalog,
   onClose,
   onApplyRecord,
 }: {
@@ -201,6 +244,7 @@ export function AiOcrScannerModal({
   module: OcrModuleKey;
   title: string;
   subtitle?: string;
+  masterCatalog?: OcrMasterCatalog;
   onClose: () => void;
   onApplyRecord: (
     record: OcrExtractedRecord,
@@ -215,6 +259,7 @@ export function AiOcrScannerModal({
   const [activeIdx, setActiveIdx] = useState(0);
   const [confirmedMap, setConfirmedMap] = useState<Record<number, boolean>>({});
   const [appliedSet, setAppliedSet] = useState<Set<number>>(new Set());
+  const [previewExpanded, setPreviewExpanded] = useState(false);
 
   const activeRecord = records[activeIdx] || null;
   const activeFile = activeRecord ? files[activeRecord.sourceFileIndex] || files[0] : null;
@@ -222,7 +267,31 @@ export function AiOcrScannerModal({
 
   if (!open) return null;
 
-  const optimizeImageForOcr = async (file: File, rawDataUrl: string): Promise<{ dataUrl: string; mimeType: string }> => {
+  const getMasterOptionsForKey = (masterKey?: FieldSpec['masterKey']): SelectOption[] => {
+    if (!masterCatalog || !masterKey) return [];
+    switch (masterKey) {
+      case 'vehicle':
+        return masterCatalog.vehicles || [];
+      case 'consignor':
+        return masterCatalog.consignors || [];
+      case 'consignee':
+        return masterCatalog.consignees || [];
+      case 'customer':
+        return masterCatalog.customers || [];
+      case 'product':
+        return masterCatalog.products || [];
+      case 'loadingStation':
+      case 'destinationStation':
+        return masterCatalog.stations || [];
+      default:
+        return [];
+    }
+  };
+
+  const optimizeImageForOcr = async (
+    file: File,
+    rawDataUrl: string
+  ): Promise<{ dataUrl: string; mimeType: string }> => {
     if (!file.type.startsWith('image/') || file.size < 450 * 1024) {
       return { dataUrl: rawDataUrl, mimeType: file.type || 'image/jpeg' };
     }
@@ -367,6 +436,80 @@ export function AiOcrScannerModal({
     );
   };
 
+  const handleSelectMasterInPreview = (sp: FieldSpec, selectedValue: string) => {
+    if (!activeRecord || !sp.masterKey) return;
+    const opts = getMasterOptionsForKey(sp.masterKey);
+    const chosenOpt = opts.find((o) => o.value === selectedValue);
+    const existingMatch = activeRecord.matchedMasters[sp.masterKey];
+    const rawExtracted = existingMatch?.rawExtracted || String(activeRecord.fields[sp.key] || '');
+
+    setRecords((prev) =>
+      prev.map((rec, idx) => {
+        if (idx !== activeIdx) return rec;
+        const nextFields = { ...rec.fields };
+        const nextMatched = { ...rec.matchedMasters };
+
+        if (!selectedValue) {
+          if (sp.masterIdKey) delete nextFields[sp.masterIdKey];
+          if (!sp.allowCustom) delete nextMatched[sp.masterKey!];
+          return { ...rec, fields: nextFields, matchedMasters: nextMatched };
+        }
+
+        const label = chosenOpt?.label || selectedValue;
+        if (sp.masterIdKey) {
+          nextFields[sp.masterIdKey] = selectedValue;
+        }
+        nextFields[sp.key] = sp.allowCustom ? label : rawExtracted || label;
+
+        nextMatched[sp.masterKey!] = {
+          id: sp.masterIdKey && /^\d+$/.test(selectedValue) ? Number(selectedValue) : undefined,
+          value: selectedValue,
+          label,
+          rawExtracted: rawExtracted || label,
+          score: 1,
+          matchType: 'exact',
+          status: 'exact',
+          candidates: existingMatch?.candidates || [],
+        };
+
+        // If Consignor was picked, auto-cascade Billing Customer from Consignor -> Customer Master
+        if (
+          sp.masterKey === 'consignor' &&
+          masterCatalog?.rawParties &&
+          masterCatalog?.rawCustomers
+        ) {
+          const consignorObj = masterCatalog.rawParties.find(
+            (p) => String(p.id) === selectedValue
+          );
+          const resolved = resolveBillingCustomerFromConsignor(
+            consignorObj,
+            masterCatalog.rawCustomers
+          );
+          if (resolved.customer) {
+            nextFields.customerId = String(resolved.customer.id);
+            nextFields.customerName = resolved.customer.customerName;
+            nextMatched.customer = {
+              id: resolved.customer.id,
+              value: String(resolved.customer.id),
+              label: resolved.customer.customerName,
+              rawExtracted: resolved.reason,
+              score: 1,
+              matchType: 'exact',
+              status: 'exact',
+              candidates: [],
+            };
+          }
+        }
+
+        return {
+          ...rec,
+          fields: nextFields,
+          matchedMasters: nextMatched,
+        };
+      })
+    );
+  };
+
   const updatePurchaseItem = (itemIdx: number, patch: Record<string, any>) => {
     setRecords((prev) =>
       prev.map((rec, idx) => {
@@ -386,10 +529,27 @@ export function AiOcrScannerModal({
   const handleApplyCurrent = (closeAfter: boolean) => {
     if (!activeRecord) return;
     if (activeRecord.needsConfirmation && !confirmedMap[activeIdx]) {
-      setError('Please review/edit the highlighted unreadable fields and check the confirmation box first.');
+      setError('Please verify highlighted/uncertain fields or master matches and check the confirmation box first.');
       return;
     }
     setError(null);
+
+    // Non-blocking: persist user-confirmed master mappings for future OCR memory
+    const learnPayload = Object.entries(activeRecord.matchedMasters || {})
+      .filter(([, m]) => m.rawExtracted && m.label && (m.status === 'exact' || m.status === 'high_confidence'))
+      .map(([masterType, m]) => ({
+        masterType,
+        rawText: m.rawExtracted,
+        masterId: m.id ?? null,
+        masterLabel: m.label,
+      }));
+    if (learnPayload.length > 0) {
+      apiRequest('/api/ai/ocr/learn-mapping', {
+        method: 'POST',
+        body: { mappings: learnPayload },
+      }).catch(() => {});
+    }
+
     const srcFile = files[activeRecord.sourceFileIndex] || files[0];
     onApplyRecord(
       activeRecord,
@@ -422,10 +582,10 @@ export function AiOcrScannerModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-3 sm:p-5">
-      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-2 sm:p-5">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-indigo-50/90 via-blue-50/70 to-white flex items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
               <Sparkles className="w-4 h-4" />
@@ -434,7 +594,7 @@ export function AiOcrScannerModal({
               <h2 className="font-display text-base font-bold text-slate-900 truncate">{title}</h2>
               <p className="text-xs text-slate-600 truncate">
                 {subtitle ||
-                  'Upload single or multiple images/PDFs · Auto-matches master Vehicle, Customer, Consignor & Product · Prompts confirmation for unreadable text'}
+                  'Smart title-based extraction · Automatic Master matching & fuzzy mapping memory · Review & confirm before saving'}
               </p>
             </div>
           </div>
@@ -448,7 +608,7 @@ export function AiOcrScannerModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
           {error && (
             <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-start gap-2 min-w-0 flex-1">
@@ -495,10 +655,10 @@ export function AiOcrScannerModal({
                   <Upload className="w-6 h-6" />
                 </div>
                 <div className="text-sm font-semibold text-slate-900">
-                  Drop or Select Multiple Transport Documents (Images &amp; PDFs)
+                  Drop or Select Transport Documents (Bilty, Loading Memo, Weighbridge Slip, Invoice, PDF)
                 </div>
                 <p className="text-xs text-slate-500 mt-1">
-                  Up to 8 files per batch (PNG, JPEG, WebP, PDF · max 4 MB each). Multi-slip photos and multi-page PDFs are automatically split into separate records.
+                  Up to 8 files per batch (PNG, JPEG, WebP, PDF · max 4 MB each). OCR reads labels semantically across any document layout and previews before saving.
                 </p>
               </div>
 
@@ -577,20 +737,20 @@ export function AiOcrScannerModal({
                   ) : (
                     <>
                       <ScanLine className="w-4 h-4" />
-                      <span>Run AI OCR on {files.length || 0} Document{files.length === 1 ? '' : 's'}</span>
+                      <span>Run Smart OCR Preview ({files.length || 0} Document{files.length === 1 ? '' : 's'})</span>
                     </>
                   )}
                 </button>
               </div>
             </div>
           ) : (
-            /* Step 2: Review Extracted Records + Auto-Matched Masters + Unreadable Confirmation */
+            /* Step 2: Side-by-Side Document Preview + Master Recognition Verification */
             <div className="space-y-4">
-              {/* Multi-record switcher */}
+              {/* Record Switcher */}
               <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xs font-semibold text-slate-800">
-                    Extracted Records ({records.length}):
+                    OCR Preview Queue ({records.length}):
                   </span>
                   {records.map((rec, idx) => (
                     <button
@@ -619,43 +779,58 @@ export function AiOcrScannerModal({
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={resetAll}
-                    className="text-xs font-medium text-indigo-700 hover:underline cursor-pointer"
-                  >
-                    Scan New Files
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={resetAll}
+                  className="text-xs font-medium text-indigo-700 hover:underline cursor-pointer"
+                >
+                  Scan Different Files
+                </button>
               </div>
 
               {activeRecord && (
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                  {/* Left: Source Document Preview + Auto-Matched Masters */}
-                  <div className="lg:col-span-5 space-y-3">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left: Uploaded Document Preview + Master Recognition Summary */}
+                  <div className="lg:col-span-5 space-y-3 lg:sticky lg:top-0">
                     <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50">
-                      <div className="px-3 py-2 border-b border-slate-200 bg-white flex items-center justify-between text-xs">
+                      <div className="px-3 py-2 border-b border-slate-200 bg-white flex items-center justify-between text-xs gap-2">
                         <span className="font-semibold text-slate-800 truncate flex items-center gap-1.5">
                           <FileImage className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                           <span className="truncate">{activeRecord.sourceFileName}</span>
                         </span>
-                        <span className="text-[11px] text-slate-500 shrink-0">
-                          Record {activeIdx + 1}/{records.length}
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] text-slate-500">
+                            {activeIdx + 1}/{records.length}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewExpanded((v) => !v)}
+                            className="p-1 text-slate-500 hover:text-slate-900 rounded border border-slate-200 cursor-pointer"
+                            title={previewExpanded ? 'Compact preview' : 'Enlarge document'}
+                          >
+                            {previewExpanded ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+                          </button>
+                        </div>
                       </div>
-                      <div className="h-56 bg-slate-100 flex items-center justify-center overflow-hidden">
+                      <div
+                        className={`${previewExpanded ? 'h-[28rem]' : 'h-64'} bg-slate-100 flex items-center justify-center overflow-auto transition-all`}
+                      >
                         {activeFile?.mimeType.startsWith('image/') ? (
                           <img
                             src={activeFile.dataUrl}
                             alt={activeFile.fileName}
                             className="w-full h-full object-contain"
                           />
+                        ) : activeFile?.mimeType === 'application/pdf' ? (
+                          <iframe
+                            src={activeFile.dataUrl}
+                            title={activeFile.fileName}
+                            className="w-full h-full bg-white"
+                          />
                         ) : (
                           <div className="text-center p-4 text-slate-600">
                             <FileText className="w-10 h-10 mx-auto text-rose-600 mb-2" />
                             <div className="text-xs font-semibold">{activeRecord.sourceFileName}</div>
-                            <div className="text-[11px] text-slate-500 mt-1">PDF Document Extracted</div>
                           </div>
                         )}
                       </div>
@@ -664,51 +839,76 @@ export function AiOcrScannerModal({
                       </div>
                     </div>
 
-                    {/* Auto-Matched Company Masters */}
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 space-y-2">
-                      <div className="text-xs font-semibold text-emerald-900 flex items-center gap-1.5">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                        <span>Auto-Matched Master Records</span>
+                    {/* Master Matching Breakdown */}
+                    <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+                      <div className="text-xs font-bold text-slate-800">
+                        Master Recognition Status (Preview Only — Not Saved Yet)
                       </div>
                       {Object.keys(activeRecord.matchedMasters || {}).length === 0 ? (
-                        <div className="text-[11px] text-slate-600">
-                          No existing master matched automatically — extracted text will be filled directly so you can select or add masters.
+                        <div className="text-[11px] text-slate-500">
+                          Extracted values are shown directly on the right. Select any Master record manually if needed.
                         </div>
                       ) : (
                         <div className="space-y-1.5">
-                          {Object.entries(activeRecord.matchedMasters).map(([k, m]) => (
-                            <div
-                              key={k}
-                              className="flex items-center justify-between gap-2 text-[11px] bg-white px-2.5 py-1.5 rounded border border-emerald-200/80"
-                            >
-                              <div className="min-w-0">
-                                <span className="capitalize font-semibold text-slate-700">{k}: </span>
-                                <span className="font-semibold text-emerald-800">{m.label}</span>
-                                {m.rawExtracted && m.rawExtracted !== m.label && (
-                                  <span className="text-slate-400"> (from &ldquo;{m.rawExtracted}&rdquo;)</span>
-                                )}
+                          {Object.entries(activeRecord.matchedMasters).map(([k, m]) => {
+                            const isGood = m.status === 'exact' || m.status === 'high_confidence' || (!m.status && m.id !== undefined);
+                            return (
+                              <div
+                                key={k}
+                                className={`flex items-start justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded border ${
+                                  isGood
+                                    ? 'bg-emerald-50/70 border-emerald-200'
+                                    : 'bg-amber-50/70 border-amber-300'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <span className="capitalize font-semibold text-slate-700">{k}: </span>
+                                  {isGood ? (
+                                    <span className="font-semibold text-emerald-900">{m.label}</span>
+                                  ) : (
+                                    <span className="font-semibold text-amber-900">
+                                      Verify &ldquo;{m.rawExtracted}&rdquo;
+                                    </span>
+                                  )}
+                                  {m.rawExtracted && m.rawExtracted !== m.label && isGood && (
+                                    <div className="text-[10px] text-slate-500 truncate">
+                                      Read as &ldquo;{m.rawExtracted}&rdquo;
+                                    </div>
+                                  )}
+                                </div>
+                                <span
+                                  className={`font-mono text-[10px] font-semibold shrink-0 ${
+                                    isGood ? 'text-emerald-700' : 'text-amber-800'
+                                  }`}
+                                >
+                                  {m.matchType === 'history'
+                                    ? 'Learned'
+                                    : m.status === 'exact'
+                                    ? '100% Exact'
+                                    : m.status === 'high_confidence'
+                                    ? `${Math.round(m.score * 100)}% Auto`
+                                    : m.status === 'ambiguous'
+                                    ? 'Ambiguous'
+                                    : m.status === 'suggested'
+                                    ? `${Math.round(m.score * 100)}% Guess`
+                                    : 'Unmatched'}
+                                </span>
                               </div>
-                              <span className="font-mono text-[10px] font-semibold text-emerald-700 shrink-0">
-                                {m.matchType === 'exact' ? '100% Exact' : `${Math.round(m.score * 100)}% Similar`}
-                              </span>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
                   </div>
 
-                  {/* Right: Extracted Editable Fields + Unreadable Confirmation */}
+                  {/* Right: Editable Extracted Fields + Master Pickers + Candidate Pills */}
                   <div className="lg:col-span-7 space-y-3">
                     {activeRecord.needsConfirmation && (
                       <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 space-y-1.5">
                         <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
                           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                          <span>Confirmation Required — Unreadable or Uncertain Data Detected</span>
+                          <span>Verification Required — Check Highlighted Fields or Ambiguous Masters</span>
                         </div>
-                        <p className="text-[11px] text-amber-800">
-                          Fields highlighted in amber below could not be read clearly from the document. Please verify or type the correct values manually before applying to the form.
-                        </p>
                         {activeRecord.warnings.length > 0 && (
                           <ul className="list-disc pl-4 text-[11px] text-amber-900 space-y-0.5">
                             {activeRecord.warnings.map((w, i) => (
@@ -723,16 +923,37 @@ export function AiOcrScannerModal({
                       {specs.map((sp) => {
                         const val = activeRecord.fields[sp.key] ?? '';
                         const conf = activeRecord.fieldConfidence[sp.key];
+                        const masterMatch = sp.masterKey
+                          ? activeRecord.matchedMasters[sp.masterKey]
+                          : undefined;
+                        const masterUncertain =
+                          Boolean(masterMatch) &&
+                          (masterMatch?.status === 'ambiguous' ||
+                            masterMatch?.status === 'suggested' ||
+                            masterMatch?.status === 'unmatched');
+                        const masterMatched =
+                          Boolean(masterMatch) &&
+                          (masterMatch?.status === 'exact' ||
+                            masterMatch?.status === 'high_confidence');
                         const isFlagged =
+                          masterUncertain ||
                           activeRecord.unreadableFields.includes(sp.key) ||
                           conf === 'unreadable' ||
                           conf === 'low';
+
+                        const masterOpts = getMasterOptionsForKey(sp.masterKey);
+                        const masterVal = sp.masterIdKey
+                          ? String(activeRecord.fields[sp.masterIdKey] || '')
+                          : String(activeRecord.fields[sp.key] || '');
+
                         return (
                           <div
                             key={sp.key}
-                            className={`p-2 rounded-lg border ${
+                            className={`p-2.5 rounded-lg border ${
                               isFlagged
                                 ? 'bg-amber-50/70 border-amber-300'
+                                : masterMatched
+                                ? 'bg-emerald-50/35 border-emerald-200'
                                 : 'bg-white border-slate-200'
                             }`}
                           >
@@ -740,24 +961,74 @@ export function AiOcrScannerModal({
                               <label className="text-[11px] font-semibold text-slate-700">
                                 {sp.label}
                               </label>
-                              {isFlagged ? (
+                              {masterMatched ? (
+                                <span className="text-[10px] font-semibold text-emerald-700">
+                                  Auto-Matched Master
+                                </span>
+                              ) : masterUncertain ? (
+                                <span className="text-[10px] font-semibold text-amber-800">
+                                  Select Master
+                                </span>
+                              ) : isFlagged ? (
                                 <span className="text-[10px] font-semibold text-amber-800">
                                   Verify / Enter
                                 </span>
-                              ) : conf === 'high' ? (
-                                <span className="text-[10px] text-emerald-700 font-medium">Clear</span>
+                              ) : val ? (
+                                <span className="text-[10px] text-slate-500 font-medium">
+                                  Extracted
+                                </span>
                               ) : null}
                             </div>
-                            <input
-                              type={sp.type || 'text'}
-                              step={sp.type === 'number' ? 'any' : undefined}
-                              value={val}
-                              onChange={(e) => updateField(sp.key, e.target.value)}
-                              placeholder={isFlagged ? 'Enter manually...' : ''}
-                              className={`w-full px-2.5 py-1.5 text-xs rounded border bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600 ${
-                                isFlagged ? 'border-amber-400' : 'border-slate-300'
-                              }`}
-                            />
+
+                            {sp.masterKey && masterOpts.length > 0 ? (
+                              <div className="space-y-1.5">
+                                <SearchableSelect
+                                  compact
+                                  allowCustom={Boolean(sp.allowCustom)}
+                                  options={masterOpts}
+                                  value={masterVal}
+                                  onChange={(nextVal) => handleSelectMasterInPreview(sp, nextVal)}
+                                  placeholder={
+                                    val
+                                      ? `OCR read: "${val}" — pick Master...`
+                                      : `Select ${sp.label}...`
+                                  }
+                                />
+                                {val && (!masterVal || (masterMatch && masterMatch.label !== val)) && (
+                                  <div className="text-[10px] text-slate-500 font-mono truncate">
+                                    OCR text: &ldquo;{val}&rdquo;
+                                  </div>
+                                )}
+                                {masterMatch?.candidates &&
+                                  masterMatch.candidates.length > 0 &&
+                                  !masterMatched && (
+                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                      {masterMatch.candidates.map((cand, cIdx) => (
+                                        <button
+                                          key={`${cand.value}-${cIdx}`}
+                                          type="button"
+                                          onClick={() => handleSelectMasterInPreview(sp, cand.value)}
+                                          className="px-2 py-0.5 text-[10px] font-medium rounded border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 cursor-pointer truncate max-w-full"
+                                          title={`Click to map to ${cand.label}`}
+                                        >
+                                          Use: {cand.label} ({Math.round(cand.score * 100)}%)
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                              </div>
+                            ) : (
+                              <input
+                                type={sp.type || 'text'}
+                                step={sp.type === 'number' ? 'any' : undefined}
+                                value={val}
+                                onChange={(e) => updateField(sp.key, e.target.value)}
+                                placeholder={isFlagged ? 'Enter manually...' : ''}
+                                className={`w-full px-2.5 py-1.5 text-xs rounded border bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600 ${
+                                  isFlagged ? 'border-amber-400' : 'border-slate-300'
+                                }`}
+                              />
+                            )}
                           </div>
                         );
                       })}
@@ -842,7 +1113,7 @@ export function AiOcrScannerModal({
                       </div>
                     )}
 
-                    {/* Explicit confirmation checkbox when unreadable fields exist */}
+                    {/* Explicit confirmation checkbox when warnings or uncertain items exist */}
                     {activeRecord.needsConfirmation && (
                       <label className="flex items-center gap-2 p-2.5 rounded-lg border border-amber-300 bg-amber-50/50 text-xs font-medium text-amber-950 cursor-pointer">
                         <input
@@ -854,7 +1125,7 @@ export function AiOcrScannerModal({
                           className="w-4 h-4 accent-indigo-600"
                         />
                         <span>
-                          I have verified or manually entered the highlighted unreadable fields for Record #{activeIdx + 1}.
+                          I have verified the highlighted fields and Master selections for Record #{activeIdx + 1}.
                         </span>
                       </label>
                     )}
@@ -899,7 +1170,7 @@ export function AiOcrScannerModal({
                 onClick={onClose}
                 className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
               >
-                Close
+                Cancel
               </button>
               <button
                 type="button"
@@ -907,9 +1178,7 @@ export function AiOcrScannerModal({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 whitespace-nowrap cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>
-                  {activeRecord.needsConfirmation ? 'Confirm & Fill Form' : 'Apply to Form'}
-                </span>
+                <span>Confirm &amp; Populate Entry</span>
               </button>
             </div>
           </div>

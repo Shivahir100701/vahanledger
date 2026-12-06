@@ -137,6 +137,7 @@ export const customers = pgTable(
       .default('0.00'),
     balanceType: text('balance_type').notNull().default('dr'),
     status: text('status').notNull().default('active'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdBy: integer('created_by').references(() => users.id),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -169,6 +170,7 @@ export const consignorsConsignees = pgTable(
     ),
     billingMode: text('billing_mode').notNull().default('billed_to_customer'),
     status: text('status').notNull().default('active'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [index('cc_company_idx').on(table.companyId)]
@@ -195,6 +197,7 @@ export const suppliers = pgTable(
       .default('0.00'),
     balanceType: text('balance_type').notNull().default('cr'),
     status: text('status').notNull().default('active'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [index('suppliers_company_idx').on(table.companyId)]
@@ -226,6 +229,7 @@ export const vehicles = pgTable(
       .default('0.00'),
     purchaseDate: text('purchase_date'),
     status: text('status').notNull().default('idle'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
@@ -235,6 +239,111 @@ export const vehicles = pgTable(
       table.registrationNumber
     ),
     index('vehicles_company_idx').on(table.companyId),
+  ]
+);
+
+// 8B. VEHICLE OWNER MASTER (OWN, GROUP, ATTACHED & MARKET FLEET OWNERS)
+export const vehicleOwners = pgTable(
+  'vehicle_owners',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    ownerName: text('owner_name').notNull(),
+    companyName: text('company_name'),
+    ownershipType: text('ownership_type').notNull().default('attached'), // owned | group | attached | market
+    pan: text('pan'),
+    gstin: text('gstin'),
+    tdsRate: numeric('tds_rate', { precision: 5, scale: 2 })
+      .notNull()
+      .default('1.00'),
+    commissionRate: numeric('commission_rate', { precision: 5, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    mobile: text('mobile').notNull(),
+    email: text('email'),
+    address: text('address'),
+    city: text('city'),
+    openingBalance: numeric('opening_balance', { precision: 14, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    balanceType: text('balance_type').notNull().default('cr'), // cr | dr
+    status: text('status').notNull().default('active'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('veh_owners_company_idx').on(table.companyId),
+    index('veh_owners_pan_idx').on(table.companyId, table.pan),
+  ]
+);
+
+// 8C. VEHICLE OWNER DETAILS (BANK, KYC, 194C TDS DECLARATION & SETTLEMENT PREFERENCES)
+export const vehicleOwnerDetails = pgTable(
+  'vehicle_owner_details',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    ownerId: integer('owner_id')
+      .references(() => vehicleOwners.id, { onDelete: 'cascade' })
+      .notNull(),
+    accountHolderName: text('account_holder_name').notNull(),
+    bankName: text('bank_name').notNull(),
+    branchName: text('branch_name'),
+    accountNumber: text('account_number').notNull(),
+    ifscCode: text('ifsc_code').notNull(),
+    upiId: text('upi_id'),
+    aadhaarNumber: text('aadhaar_number'),
+    panVerified: boolean('pan_verified').notNull().default(false),
+    tdsDeclarationSubmitted: boolean('tds_declaration_submitted')
+      .notNull()
+      .default(false),
+    fleetCount: integer('fleet_count').notNull().default(1),
+    preferredPaymentMode: text('preferred_payment_mode')
+      .notNull()
+      .default('neft_rtgs'), // neft_rtgs | imps | cheque | upi | cash
+    remarks: text('remarks'),
+    status: text('status').notNull().default('active'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('veh_owner_details_company_idx').on(table.companyId),
+    index('veh_owner_details_owner_idx').on(table.companyId, table.ownerId),
+  ]
+);
+
+// 8D. VEHICLE DOCUMENTS MASTER (INSURANCE, FITNESS, PERMITS, PUC, RC, TAX, CALIBRATION, HAZMAT)
+export const vehicleDocuments = pgTable(
+  'vehicle_documents',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    vehicleId: integer('vehicle_id')
+      .references(() => vehicles.id, { onDelete: 'cascade' })
+      .notNull(),
+    documentType: text('document_type').notNull(), // rc_book | insurance | fitness | national_permit | state_permit | puc | road_tax | calibration | hazmat_permit | explosive_licence | other
+    documentNumber: text('document_number').notNull(),
+    issuingAuthority: text('issuing_authority'),
+    issueDate: text('issue_date'),
+    expiryDate: text('expiry_date'),
+    renewalCost: numeric('renewal_cost', { precision: 12, scale: 2 })
+      .notNull()
+      .default('0.00'),
+    reminderDays: integer('reminder_days').notNull().default(30),
+    remarks: text('remarks'),
+    status: text('status').notNull().default('valid'), // valid | expiring_soon | expired | renewed
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('veh_docs_company_idx').on(table.companyId),
+    index('veh_docs_vehicle_idx').on(table.companyId, table.vehicleId),
   ]
 );
 
@@ -267,8 +376,11 @@ export const drivers = pgTable(
       () => vehicles.id,
       { onDelete: 'set null' }
     ),
+    vehicleAssignedFrom: text('vehicle_assigned_from'),
+    vehicleAssignedTo: text('vehicle_assigned_to'),
     documentNotes: text('document_notes'),
     status: text('status').notNull().default('active'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
@@ -277,6 +389,32 @@ export const drivers = pgTable(
       table.companyId,
       table.licenceNumber
     ),
+  ]
+);
+
+// 9B. DRIVER VEHICLE ASSIGNMENTS HISTORY (WITH ASSIGN & UNASSIGN DATES)
+export const driverVehicleAssignments = pgTable(
+  'driver_vehicle_assignments',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    driverId: integer('driver_id')
+      .references(() => drivers.id, { onDelete: 'cascade' })
+      .notNull(),
+    vehicleId: integer('vehicle_id')
+      .references(() => vehicles.id, { onDelete: 'cascade' })
+      .notNull(),
+    assignedDate: text('assigned_date').notNull(),
+    unassignedDate: text('unassigned_date'),
+    remarks: text('remarks'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('drv_veh_assign_company_idx').on(table.companyId),
+    index('drv_veh_assign_driver_idx').on(table.driverId),
+    index('drv_veh_assign_vehicle_idx').on(table.vehicleId),
   ]
 );
 
@@ -293,6 +431,7 @@ export const referenceMasters = pgTable(
     code: text('code'),
     meta: jsonb('meta').$type<Record<string, unknown>>().notNull().default({}),
     status: text('status').notNull().default('active'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
@@ -326,6 +465,7 @@ export const freightRates = pgTable(
       .default('0.00'),
     effectiveFrom: text('effective_from'),
     status: text('status').notNull().default('active'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [index('freight_rates_company_idx').on(table.companyId)]
@@ -398,8 +538,14 @@ export const lrs = pgTable(
     unloadingStatus: text('unloading_status').notNull().default('pending'),
     billingStatus: text('billing_status').notNull().default('unbilled'),
     remarks: text('remarks'),
+    attachmentDocId: integer('attachment_doc_id').references(() => documents.id, {
+      onDelete: 'set null',
+    }),
+    ocrExtractedData: jsonb('ocr_extracted_data').$type<Record<string, unknown>>(),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdBy: integer('created_by').references(() => users.id),
     createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex('lrs_company_number_uidx').on(table.companyId, table.lrNumber),
@@ -434,6 +580,7 @@ export const dieselEntries = pgTable(
     paymentMode: text('payment_mode').notNull().default('credit'),
     invoiceNumber: text('invoice_number'),
     remarks: text('remarks'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [index('diesel_company_date_idx').on(table.companyId, table.entryDate)]
@@ -458,6 +605,7 @@ export const vehicleExpenses = pgTable(
     accountName: text('account_name').notNull().default('HDFC Current A/c'),
     referenceNumber: text('reference_number'),
     remarks: text('remarks'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
@@ -506,6 +654,7 @@ export const accounts = pgTable(
       .default('0.00'),
     openingSide: text('opening_side').notNull().default('Dr'), // Dr | Cr
     isSystem: boolean('is_system').notNull().default(false),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (table) => [
@@ -565,6 +714,7 @@ export const vouchers = pgTable(
       .default('0.00'),
     bankReconciled: boolean('bank_reconciled').notNull().default(false),
     bankClearDate: text('bank_clear_date'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdBy: integer('created_by').references(() => users.id, {
       onDelete: 'set null',
     }),
@@ -668,6 +818,7 @@ export const purchaseBills = pgTable(
       { onDelete: 'set null' }
     ),
     remarks: text('remarks'),
+    customFields: jsonb('custom_fields').$type<Record<string, unknown>>().notNull().default({}),
     createdBy: integer('created_by').references(() => users.id, {
       onDelete: 'set null',
     }),
@@ -741,6 +892,206 @@ export const purchaseBillPayments = pgTable(
   (table) => [
     index('pbpay_company_bill_idx').on(table.companyId, table.purchaseBillId),
     index('pbpay_company_voucher_idx').on(table.companyId, table.voucherId),
+  ]
+);
+
+// 21. OCR MASTER MAPPING HISTORY (LEARNS PREVIOUS USER-CONFIRMED OCR -> MASTER LINKS)
+export const ocrMasterMappings = pgTable(
+  'ocr_master_mappings',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    masterType: text('master_type').notNull(),
+    rawTextNormalized: text('raw_text_normalized').notNull(),
+    rawTextSample: text('raw_text_sample').notNull(),
+    masterId: integer('master_id'),
+    masterLabel: text('master_label').notNull(),
+    usageCount: integer('usage_count').notNull().default(1),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('ocr_map_company_type_norm_uidx').on(
+      table.companyId,
+      table.masterType,
+      table.rawTextNormalized
+    ),
+    index('ocr_map_company_idx').on(table.companyId),
+  ]
+);
+
+// 22. DYNAMIC FORM & PRINT CONFIGURATIONS (PER TENANT, PER MODULE)
+export const formConfigs = pgTable(
+  'form_configs',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    moduleKey: text('module_key').notNull(),
+    templateKey: text('template_key').notNull(),
+    name: text('name').notNull(),
+    description: text('description'),
+    isSystemPreset: boolean('is_system_preset').notNull().default(false),
+    isActive: boolean('is_active').notNull().default(false),
+    syncEditWithEntry: boolean('sync_edit_with_entry').notNull().default(true),
+    entryConfig: jsonb('entry_config').$type<Record<string, unknown>>().notNull(),
+    editConfig: jsonb('edit_config').$type<Record<string, unknown>>().notNull(),
+    printConfig: jsonb('print_config').$type<Record<string, unknown>>().notNull(),
+    listConfig: jsonb('list_config').$type<Record<string, unknown>>(),
+    createdBy: integer('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('form_cfg_company_mod_tpl_uidx').on(
+      table.companyId,
+      table.moduleKey,
+      table.templateKey
+    ),
+    index('form_cfg_company_mod_idx').on(table.companyId, table.moduleKey),
+  ]
+);
+
+// 23. DEVELOPER TOOLS: CUSTOM ERP MODULES (TENANT-ISOLATED NO-CODE BUILDER)
+export const customModules = pgTable(
+  'custom_modules',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    moduleKey: text('module_key').notNull(),
+    name: text('name').notNull(),
+    pluralName: text('plural_name').notNull(),
+    description: text('description'),
+    icon: text('icon').notNull().default('Layers'),
+    sidebarGroup: text('sidebar_group').notNull().default('Custom Modules'),
+    numberPrefix: text('number_prefix').notNull().default('MOD'),
+    nextNumber: integer('next_number').notNull().default(1),
+    status: text('status').notNull().default('active'), // active | inactive | archived
+    listConfig: jsonb('list_config').$type<Record<string, unknown> | null>(),
+    printConfig: jsonb('print_config').$type<Record<string, unknown> | null>(),
+    createdBy: integer('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('cmod_company_key_uidx').on(table.companyId, table.moduleKey),
+    index('cmod_company_status_idx').on(table.companyId, table.status),
+  ]
+);
+
+// 24. DEVELOPER TOOLS: CUSTOM MODULE FIELDS & DATA MAPPER RULES
+export const customModuleFields = pgTable(
+  'custom_module_fields',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    moduleId: integer('module_id')
+      .references(() => customModules.id, { onDelete: 'cascade' })
+      .notNull(),
+    fieldKey: text('field_key').notNull(),
+    label: text('label').notNull(),
+    fieldType: text('field_type').notNull(), // text | textarea | number | decimal | currency | date | datetime | select | checkbox | lookup
+    placeholder: text('placeholder'),
+    defaultValue: text('default_value'),
+    required: boolean('required').notNull().default(false),
+    sortOrder: integer('sort_order').notNull().default(1),
+    colSpan: integer('col_span').notNull().default(6),
+    align: text('align').notNull().default('left'),
+    options: jsonb('options').$type<string[]>().notNull().default([]),
+    lookupConfig: jsonb('lookup_config').$type<Record<string, unknown> | null>(),
+    showInEntry: boolean('show_in_entry').notNull().default(true),
+    showInList: boolean('show_in_list').notNull().default(true),
+    showInPrint: boolean('show_in_print').notNull().default(true),
+    showInCsv: boolean('show_in_csv').notNull().default(true),
+    status: text('status').notNull().default('active'), // active | archived
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('cmodf_mod_key_uidx').on(table.moduleId, table.fieldKey),
+    index('cmodf_company_mod_idx').on(table.companyId, table.moduleId),
+  ]
+);
+
+// 25. DEVELOPER TOOLS: CUSTOM MODULE LIVE DATA RECORDS
+export const customModuleRecords = pgTable(
+  'custom_module_records',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    moduleId: integer('module_id')
+      .references(() => customModules.id, { onDelete: 'cascade' })
+      .notNull(),
+    recordNumber: text('record_number').notNull(),
+    data: jsonb('data').$type<Record<string, unknown>>().notNull().default({}),
+    status: text('status').notNull().default('active'), // active | archived
+    createdBy: integer('created_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    updatedBy: integer('updated_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('cmodr_company_mod_num_uidx').on(
+      table.companyId,
+      table.moduleId,
+      table.recordNumber
+    ),
+    index('cmodr_company_mod_status_idx').on(
+      table.companyId,
+      table.moduleId,
+      table.status
+    ),
+  ]
+);
+
+// 26. DEVELOPER TOOLS: PER-EMPLOYEE GRANULAR PERMISSIONS FOR CUSTOM MODULES
+export const customModulePermissions = pgTable(
+  'custom_module_permissions',
+  {
+    id: serial('id').primaryKey(),
+    companyId: integer('company_id')
+      .references(() => companies.id, { onDelete: 'cascade' })
+      .notNull(),
+    moduleId: integer('module_id')
+      .references(() => customModules.id, { onDelete: 'cascade' })
+      .notNull(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    canView: boolean('can_view').notNull().default(false),
+    canCreate: boolean('can_create').notNull().default(false),
+    canEdit: boolean('can_edit').notNull().default(false),
+    canDelete: boolean('can_delete').notNull().default(false),
+    canPrint: boolean('can_print').notNull().default(false),
+    canExport: boolean('can_export').notNull().default(false),
+    updatedBy: integer('updated_by').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('cmodp_company_mod_user_uidx').on(
+      table.companyId,
+      table.moduleId,
+      table.userId
+    ),
+    index('cmodp_company_user_idx').on(table.companyId, table.userId),
   ]
 );
 

@@ -5,6 +5,7 @@ import { db } from '../db/index.ts';
 import {
   accounts,
   companies,
+  consignorsConsignees,
   customers,
   documents,
   lrs,
@@ -178,6 +179,7 @@ accountingRouter.get('/workspace', requirePermission('finance.view'), async (req
       pbPayRows,
       supplierRows,
       customerRows,
+      partyRows,
       vehicleRows,
       lrRows,
     ] = await Promise.all([
@@ -189,18 +191,30 @@ accountingRouter.get('/workspace', requirePermission('finance.view'), async (req
       db.select().from(purchaseBillPayments).where(eq(purchaseBillPayments.companyId, cid)),
       db.select().from(suppliers).where(eq(suppliers.companyId, cid)).orderBy(asc(suppliers.supplierName)),
       db.select().from(customers).where(eq(customers.companyId, cid)).orderBy(asc(customers.customerName)),
+      db.select().from(consignorsConsignees).where(eq(consignorsConsignees.companyId, cid)).orderBy(asc(consignorsConsignees.name)),
       db.select().from(vehicles).where(eq(vehicles.companyId, cid)).orderBy(asc(vehicles.registrationNumber)),
       db
         .select({
           id: lrs.id,
           lrNumber: lrs.lrNumber,
           lrDate: lrs.lrDate,
+          customerId: lrs.customerId,
+          consignorId: lrs.consignorId,
+          consigneeId: lrs.consigneeId,
+          vehicleId: lrs.vehicleId,
+          loadingStation: lrs.loadingStation,
+          destinationStation: lrs.destinationStation,
+          productName: lrs.productName,
+          netWeight: lrs.netWeight,
+          freightRate: lrs.freightRate,
           totalFreight: lrs.totalFreight,
           gstRate: lrs.gstRate,
           gstAmount: lrs.gstAmount,
+          billingStatus: lrs.billingStatus,
         })
         .from(lrs)
-        .where(eq(lrs.companyId, cid)),
+        .where(eq(lrs.companyId, cid))
+        .orderBy(desc(lrs.id)),
     ]);
 
     const statements = computeStatements(acctRows, lineRows);
@@ -253,7 +267,9 @@ accountingRouter.get('/workspace', requirePermission('finance.view'), async (req
       })),
       suppliers: supplierRows,
       customers: customerRows,
+      parties: partyRows,
       vehicles: vehicleRows,
+      lrs: lrRows,
       taxSummary: {
         outputCgst,
         outputSgst,
@@ -282,6 +298,7 @@ accountingRouter.post('/accounts', requirePermission('finance.write'), async (re
       subType: z.string().trim().min(2).max(40).default('General'),
       openingBalance: z.coerce.number().min(0).default(0),
       openingSide: z.enum(['Dr', 'Cr']).default('Dr'),
+      customFields: z.record(z.string(), z.unknown()).optional(),
     });
     const data = schema.parse(req.body);
 
@@ -296,6 +313,7 @@ accountingRouter.post('/accounts', requirePermission('finance.write'), async (re
         openingBalance: round2(data.openingBalance).toFixed(2),
         openingSide: data.openingSide,
         isSystem: false,
+        customFields: data.customFields ?? {},
       })
       .returning();
 
@@ -333,6 +351,7 @@ accountingRouter.put('/accounts/:id', requirePermission('finance.write'), async 
       subType: z.string().trim().min(2).max(40).default('General'),
       openingBalance: z.coerce.number().min(0).default(0),
       openingSide: z.enum(['Dr', 'Cr']).default('Dr'),
+      customFields: z.record(z.string(), z.unknown()).optional(),
     });
     const data = schema.parse(req.body);
 
@@ -352,6 +371,10 @@ accountingRouter.put('/accounts/:id', requirePermission('finance.write'), async 
         subType: data.subType,
         openingBalance: round2(data.openingBalance).toFixed(2),
         openingSide: data.openingSide,
+        customFields:
+          data.customFields !== undefined
+            ? { ...(existing.customFields || {}), ...data.customFields }
+            : existing.customFields,
       })
       .where(and(eq(accounts.id, id), eq(accounts.companyId, req.companyId!)))
       .returning();
@@ -392,6 +415,7 @@ const purchaseBillSchema = z.object({
   otherCharges: z.coerce.number().min(0).default(0),
   attachmentDocId: z.coerce.number().int().positive().optional().nullable(),
   remarks: z.string().trim().max(500).optional().nullable(),
+  customFields: z.record(z.string(), z.unknown()).optional(),
   items: z
     .array(
       z.object({
@@ -617,6 +641,7 @@ accountingRouter.post('/purchase-bills', requirePermission('finance.write'), asy
           paymentStatus: 'Pending',
           attachmentDocId: data.attachmentDocId ?? null,
           remarks: data.remarks || null,
+          customFields: data.customFields ?? {},
           createdBy: req.dbUser!.id,
         })
         .returning();
@@ -828,6 +853,10 @@ accountingRouter.put('/purchase-bills/:id', requirePermission('finance.write'), 
           paymentStatus,
           attachmentDocId: data.attachmentDocId ?? existing.attachmentDocId,
           remarks: data.remarks || null,
+          customFields:
+            data.customFields !== undefined
+              ? { ...(existing.customFields || {}), ...data.customFields }
+              : existing.customFields,
         })
         .where(and(eq(purchaseBills.id, id), eq(purchaseBills.companyId, cid)));
 
@@ -881,6 +910,7 @@ const voucherSchema = z.object({
   referenceNo: z.string().trim().max(120).optional().nullable(),
   chequeNo: z.string().trim().max(60).optional().nullable(),
   narration: z.string().trim().min(2, 'Narration is required').max(500),
+  customFields: z.record(z.string(), z.unknown()).optional(),
   lines: z
     .array(
       z.object({
@@ -969,6 +999,7 @@ accountingRouter.post('/vouchers', requirePermission('finance.write'), async (re
           narration: data.narration,
           totalDebit: totalDr.toFixed(2),
           totalCredit: totalCr.toFixed(2),
+          customFields: data.customFields ?? {},
           createdBy: req.dbUser!.id,
         })
         .returning();
@@ -1099,6 +1130,10 @@ accountingRouter.put('/vouchers/:id', requirePermission('finance.write'), async 
           narration: data.narration,
           totalDebit: totalDr.toFixed(2),
           totalCredit: totalCr.toFixed(2),
+          customFields:
+            data.customFields !== undefined
+              ? { ...(existing.customFields || {}), ...data.customFields }
+              : existing.customFields,
         })
         .where(and(eq(vouchers.id, id), eq(vouchers.companyId, cid)))
         .returning();

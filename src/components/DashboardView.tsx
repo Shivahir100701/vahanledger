@@ -25,6 +25,8 @@ import {
   Download,
   Fuel,
   IndianRupee,
+  MapPin,
+  Phone,
   Printer,
   ReceiptIndianRupee,
   RefreshCw,
@@ -34,7 +36,7 @@ import {
   Truck,
   Wallet,
 } from 'lucide-react';
-import { apiRequest, exportToCsv, formatINR } from '../lib/api';
+import { apiRequest, exportStructuredCsv, formatINR } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 
 export interface DashboardData {
@@ -218,12 +220,41 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
+      {/* Official Print Header for Executive Report */}
+      <div className="hidden print:block border-b-2 border-slate-900 pb-4 mb-4">
+        <div className="flex justify-between items-start">
+          <div>
+            <h1 className="text-xl font-black uppercase text-slate-900 tracking-tight">
+              {erp?.activeCompany.name}
+            </h1>
+            <div className="text-xs text-slate-600 font-medium">{erp?.activeCompany.legalName}</div>
+            <div className="text-xs text-slate-600 mt-1">
+              {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}
+              {erp?.activeCompany.city || ''} {erp?.activeCompany.state || ''} {erp?.activeCompany.pincode ? `- ${erp.activeCompany.pincode}` : ''}
+            </div>
+          </div>
+          <div className="text-right text-xs">
+            <div className="font-mono font-bold text-slate-900">GSTIN: {erp?.activeCompany.gstin || 'N/A'}</div>
+            <div className="font-mono text-slate-600">PAN: {erp?.activeCompany.pan || 'N/A'}</div>
+            <div className="font-mono text-slate-600">Ph: {erp?.activeCompany.phone || 'N/A'}</div>
+            <div className="font-bold text-blue-800 mt-1">FY {erp?.activeCompany.financialYear} EXECUTIVE FLEET REPORT</div>
+          </div>
+        </div>
+      </div>
+
       {/* Executive Color Banner Header */}
       <div className="rounded-xl bg-gradient-to-r from-slate-900 via-blue-950 to-indigo-950 text-white p-5 sm:p-6 shadow-sm">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
           <div className="space-y-1.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-blue-300">
-              {erp?.activeCompany.name} · FY {erp?.activeCompany.financialYear}
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-blue-300">
+              <span>{erp?.activeCompany.name}</span>
+              <span>·</span>
+              <span>FY {erp?.activeCompany.financialYear}</span>
+              {erp?.activeCompany.gstin && (
+                <span className="font-mono bg-blue-900/80 border border-blue-400/30 px-1.5 py-0.5 rounded text-[10px] text-blue-200">
+                  GST: {erp.activeCompany.gstin}
+                </span>
+              )}
             </div>
             <h1 className="font-display text-2xl font-bold tracking-tight text-white">
               Owner Executive Command Center
@@ -231,6 +262,23 @@ export function DashboardView({
             <p className="text-xs text-slate-300">
               Real-time fleet utilization, freight P&amp;L, GST receivables, fuel efficiency, and RTO compliance health
             </p>
+            {/* Live Company Contact Bar */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300 pt-1 border-t border-white/10 mt-2">
+              {erp?.activeCompany.address && (
+                <span className="flex items-center gap-1 truncate max-w-md">
+                  <MapPin className="w-3 h-3 text-blue-400 shrink-0" />
+                  <span className="truncate">
+                    {erp.activeCompany.address}, {erp.activeCompany.city || ''} {erp.activeCompany.state || ''} {erp.activeCompany.pincode ? `- ${erp.activeCompany.pincode}` : ''}
+                  </span>
+                </span>
+              )}
+              {erp?.activeCompany.phone && (
+                <span className="flex items-center gap-1 font-mono text-blue-200">
+                  <Phone className="w-3 h-3 text-blue-400 shrink-0" />
+                  <span>{erp.activeCompany.phone}</span>
+                </span>
+              )}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 no-print">
             <button
@@ -244,9 +292,21 @@ export function DashboardView({
             <button
               type="button"
               onClick={() =>
-                exportToCsv(
+                exportStructuredCsv(
                   `${erp?.activeCompany.code || 'erp'}_vehicle_profitability`,
-                  data.vehicleProfitability
+                  data.vehicleProfitability as any[],
+                  [
+                    { label: 'Vehicle No.', value: (v: any) => v.registrationNumber },
+                    { label: 'Vehicle Type', value: (v: any) => v.vehicleType },
+                    { label: 'Status', value: (v: any) => v.status },
+                    { label: 'Trips', value: (v: any) => v.trips },
+                    { label: 'Freight Revenue (₹)', value: (v: any) => v.revenue },
+                    { label: 'Diesel Cost (₹)', value: (v: any) => v.dieselCost },
+                    { label: 'Other Operating Cost (₹)', value: (v: any) => v.otherCost },
+                    { label: 'Driver Salary Cost (₹)', value: (v: any) => v.salaryCost },
+                    { label: 'Total Cost (₹)', value: (v: any) => v.totalCost },
+                    { label: 'Net Profit (₹)', value: (v: any) => v.profit },
+                  ]
                 )
               }
               disabled={data.vehicleProfitability.length === 0}
@@ -263,72 +323,86 @@ export function DashboardView({
               <Printer className="w-3.5 h-3.5" />
               <span>Print</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('ai_assistant')}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 whitespace-nowrap shrink-0 cursor-pointer transition-colors shadow-sm"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>Ask AI Analyst</span>
-            </button>
+            {hasPermission('ai.use') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('ai_assistant')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 whitespace-nowrap shrink-0 cursor-pointer transition-colors shadow-sm"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Ask AI Analyst</span>
+              </button>
+            )}
           </div>
         </div>
 
         {/* Fast Operational Quick Actions */}
-        <div className="mt-5 pt-4 border-t border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-2.5 no-print">
-          <button
-            type="button"
-            onClick={() => onNavigate('lrs')}
-            className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
-          >
-            <div className="w-8 h-8 rounded-md bg-blue-500/25 text-blue-200 flex items-center justify-center shrink-0">
-              <ScanLine className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white truncate">LR Loading + OCR</div>
-              <div className="text-[10px] text-blue-200 truncate">Scan &amp; auto-match masters</div>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('accounting')}
-            className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
-          >
-            <div className="w-8 h-8 rounded-md bg-violet-500/25 text-violet-200 flex items-center justify-center shrink-0">
-              <ReceiptIndianRupee className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white truncate">Purchase Bills &amp; Ledger</div>
-              <div className="text-[10px] text-violet-200 truncate">OCR GST invoices &amp; Tally</div>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('diesel')}
-            className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
-          >
-            <div className="w-8 h-8 rounded-md bg-amber-500/25 text-amber-200 flex items-center justify-center shrink-0">
-              <Fuel className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white truncate">Diesel &amp; Expenses</div>
-              <div className="text-[10px] text-amber-200 truncate">Scan pump slips &amp; tolls</div>
-            </div>
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('vehicles')}
-            className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
-          >
-            <div className="w-8 h-8 rounded-md bg-teal-500/25 text-teal-200 flex items-center justify-center shrink-0">
-              <Truck className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white truncate">Fleet &amp; Compliance</div>
-              <div className="text-[10px] text-teal-200 truncate">RC, Insurance &amp; FASTag</div>
-            </div>
-          </button>
-        </div>
+        {(hasPermission('operations.view') ||
+          hasPermission('finance.view') ||
+          hasPermission('masters.view')) && (
+          <div className="mt-5 pt-4 border-t border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-2.5 no-print">
+            {hasPermission('operations.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('lrs')}
+                className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
+              >
+                <div className="w-8 h-8 rounded-md bg-blue-500/25 text-blue-200 flex items-center justify-center shrink-0">
+                  <ScanLine className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">LR Loading + OCR</div>
+                  <div className="text-[10px] text-blue-200 truncate">Scan &amp; auto-match masters</div>
+                </div>
+              </button>
+            )}
+            {hasPermission('finance.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('accounting')}
+                className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
+              >
+                <div className="w-8 h-8 rounded-md bg-violet-500/25 text-violet-200 flex items-center justify-center shrink-0">
+                  <ReceiptIndianRupee className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">Purchase Bills &amp; Ledger</div>
+                  <div className="text-[10px] text-violet-200 truncate">OCR GST invoices &amp; Tally</div>
+                </div>
+              </button>
+            )}
+            {hasPermission('operations.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('diesel')}
+                className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
+              >
+                <div className="w-8 h-8 rounded-md bg-amber-500/25 text-amber-200 flex items-center justify-center shrink-0">
+                  <Fuel className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">Diesel &amp; Expenses</div>
+                  <div className="text-[10px] text-amber-200 truncate">Scan pump slips &amp; tolls</div>
+                </div>
+              </button>
+            )}
+            {hasPermission('masters.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('vehicles')}
+                className="flex items-center gap-2.5 px-3 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-left transition-colors cursor-pointer"
+              >
+                <div className="w-8 h-8 rounded-md bg-teal-500/25 text-teal-200 flex items-center justify-center shrink-0">
+                  <Truck className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">Fleet &amp; Compliance</div>
+                  <div className="text-[10px] text-teal-200 truncate">RC, Insurance &amp; FASTag</div>
+                </div>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Empty Company Onboarding Banner */}
@@ -346,13 +420,15 @@ export function DashboardView({
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => onNavigate('vehicles')}
-              className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
-            >
-              Add First Vehicle
-            </button>
+            {hasPermission('masters.write') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('vehicles')}
+                className="px-4 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+              >
+                Add First Vehicle
+              </button>
+            )}
             {hasPermission('company.manage') && (
               <button
                 type="button"
@@ -708,13 +784,15 @@ export function DashboardView({
                 Net freight profit per truck (green = profitable, rose = loss-making)
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('vehicles')}
-              className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Manage Fleet
-            </button>
+            {hasPermission('masters.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('vehicles')}
+                className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Manage Fleet
+              </button>
+            )}
           </div>
 
           {topVehiclesChart.length > 0 && (
@@ -854,13 +932,15 @@ export function DashboardView({
             <h2 className="font-display text-sm font-bold text-slate-900">
               Customer Revenue &amp; Outstanding
             </h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('customers')}
-              className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              View Customers
-            </button>
+            {hasPermission('masters.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('customers')}
+                className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                View Customers
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
@@ -904,13 +984,15 @@ export function DashboardView({
             <h2 className="font-display text-sm font-bold text-slate-900">
               Recent Business Transactions
             </h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('lrs')}
-              className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Open LR Register
-            </button>
+            {hasPermission('operations.view') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('lrs')}
+                className="text-xs font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Open LR Register
+              </button>
+            )}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">

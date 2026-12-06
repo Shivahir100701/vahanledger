@@ -1,9 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import { apiRequest, exportToCsv, formatINR } from '../lib/api';
+import { Download, Pencil, Plus, Printer, Search, Trash2, X } from 'lucide-react';
+import {
+  apiRequest,
+  CsvColumnDef,
+  exportStructuredCsv,
+  formatCustomFieldCellValue,
+  formatINR,
+  getCustomFieldCsvValue,
+} from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { useFormConfig } from '../context/FormConfigContext';
 import { ConfirmModal } from './ConfirmModal';
 import { AiOcrButton, AiOcrScannerModal, OcrExtractedRecord } from './AiOcrScannerModal';
+import { DynamicFieldsGrid } from './DynamicFieldsGrid';
+import { DynamicPrintDocument } from './DynamicPrintDocument';
+import { downloadDynamicModulePdf } from '../lib/loading-pdf';
+import { getCompanyBranding } from '../lib/branding';
+import { ListColumnCustomizer } from './ListColumnCustomizer';
 
 export interface SupplierRow {
   id: number;
@@ -18,6 +31,7 @@ export interface SupplierRow {
   openingBalance: string;
   balanceType: 'cr' | 'dr';
   status: 'active' | 'inactive';
+  customFields?: Record<string, unknown> | null;
 }
 
 const emptySupplier = {
@@ -36,6 +50,17 @@ const emptySupplier = {
 
 export function SuppliersMasterView() {
   const { erp, hasPermission } = useAuth();
+  const { getModuleConfig, getListColumns } = useFormConfig();
+  const supplierTemplate = getModuleConfig('supplier_master');
+  const visibleSupplierCols = useMemo(
+    () => getListColumns('supplier_master').filter((c) => c.visible),
+    [getListColumns]
+  );
+  const branding = useMemo(
+    () => (erp?.activeCompany.id ? getCompanyBranding(erp.activeCompany.id) : {}),
+    [erp?.activeCompany.id]
+  );
+
   const [rows, setRows] = useState<SupplierRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -43,9 +68,11 @@ export function SuppliersMasterView() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [form, setForm] = useState(emptySupplier);
+  const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<SupplierRow | null>(null);
+  const [printTarget, setPrintTarget] = useState<SupplierRow | null>(null);
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrBanner, setOcrBanner] = useState<string | null>(null);
 
@@ -82,6 +109,7 @@ export function SuppliersMasterView() {
     setEditingId(null);
     setError(null);
     setOcrBanner(null);
+    setCustomFields({});
     setForm(emptySupplier);
     setDrawerOpen(true);
   };
@@ -90,6 +118,7 @@ export function SuppliersMasterView() {
     setEditingId(r.id);
     setError(null);
     setOcrBanner(null);
+    setCustomFields(r.customFields && typeof r.customFields === 'object' ? r.customFields : {});
     setForm({
       supplierName: r.supplierName,
       supplierType: r.supplierType,
@@ -131,10 +160,11 @@ export function SuppliersMasterView() {
     try {
       setSaving(true);
       setError(null);
+      const payload = { ...form, customFields };
       if (editingId) {
-        await apiRequest(`/api/masters/suppliers/${editingId}`, { method: 'PUT', body: form });
+        await apiRequest(`/api/masters/suppliers/${editingId}`, { method: 'PUT', body: payload });
       } else {
-        await apiRequest('/api/masters/suppliers', { method: 'POST', body: form });
+        await apiRequest('/api/masters/suppliers', { method: 'POST', body: payload });
       }
       setDrawerOpen(false);
       await loadData();
@@ -160,6 +190,55 @@ export function SuppliersMasterView() {
     }
   };
 
+  const handleExportSuppliersCsv = () => {
+    const csvCols: CsvColumnDef<SupplierRow>[] = [];
+    for (const col of visibleSupplierCols) {
+      switch (col.key) {
+        case 'supplierName':
+          csvCols.push(
+            { label: 'Supplier Name', value: (s) => s.supplierName },
+            { label: 'Address', value: (s) => s.address || '' }
+          );
+          break;
+        case 'supplierType':
+          csvCols.push({ label: col.label, value: (s) => s.supplierType.replace(/_/g, ' ') });
+          break;
+        case 'gstin':
+          csvCols.push({ label: col.label, value: (s) => s.gstin || '' });
+          break;
+        case 'contact':
+          csvCols.push(
+            { label: 'Contact Person', value: (s) => s.contactPerson || '' },
+            { label: 'Mobile', value: (s) => s.mobile },
+            { label: 'Email', value: (s) => s.email || '' }
+          );
+          break;
+        case 'openingBalance':
+          csvCols.push(
+            { label: 'Opening Balance (₹)', value: (s) => s.openingBalance },
+            { label: 'Dr / Cr', value: (s) => s.balanceType.toUpperCase() }
+          );
+          break;
+        case 'paymentTermsDays':
+          csvCols.push({ label: col.label, value: (s) => s.paymentTermsDays });
+          break;
+        case 'status':
+          csvCols.push({ label: col.label, value: (s) => s.status });
+          break;
+        default:
+          if (col.isCustom || col.key.startsWith('cf_')) {
+            csvCols.push({
+              key: col.key,
+              label: col.label,
+              value: (s) => getCustomFieldCsvValue(s.customFields, col.key),
+            });
+          }
+          break;
+      }
+    }
+    exportStructuredCsv('supplier_master', filtered as any[], csvCols as any[]);
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -170,9 +249,10 @@ export function SuppliersMasterView() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <ListColumnCustomizer moduleKey="supplier_master" />
           <button
             type="button"
-            onClick={() => exportToCsv('supplier_master', filtered as any[])}
+            onClick={handleExportSuppliersCsv}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
@@ -238,38 +318,113 @@ export function SuppliersMasterView() {
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                <th className="py-2.5 px-4">Supplier Name</th>
-                <th className="py-2.5 px-3">Category</th>
-                <th className="py-2.5 px-3">GSTIN</th>
-                <th className="py-2.5 px-3">Contact</th>
-                <th className="py-2.5 px-3 text-right">Opening Bal.</th>
+                {visibleSupplierCols.map((col, idx) => (
+                  <th
+                    key={col.key}
+                    className={`py-2.5 ${idx === 0 ? 'px-4' : 'px-3'} ${
+                      col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
+                    }`}
+                  >
+                    {col.label}
+                  </th>
+                ))}
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {loading ? (
-                <tr><td colSpan={6} className="py-8 text-center text-slate-400">Loading suppliers...</td></tr>
+                <tr>
+                  <td colSpan={visibleSupplierCols.length + 1} className="py-8 text-center text-slate-400">
+                    Loading suppliers...
+                  </td>
+                </tr>
               ) : filtered.length === 0 ? (
-                <tr><td colSpan={6} className="py-10 text-center text-slate-500">No suppliers found.</td></tr>
+                <tr>
+                  <td colSpan={visibleSupplierCols.length + 1} className="py-10 text-center text-slate-500">
+                    No suppliers found.
+                  </td>
+                </tr>
               ) : (
-                filtered.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50/80">
-                    <td className="py-2.5 px-4">
-                      <div className="font-semibold text-slate-900">{s.supplierName}</div>
-                      <div className="text-slate-500">{s.address || '-'}</div>
-                    </td>
-                    <td className="py-2.5 px-3 capitalize text-slate-700">
-                      {s.supplierType.replace(/_/g, ' ')}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-700">{s.gstin || '-'}</td>
-                    <td className="py-2.5 px-3">
-                      <div>{s.contactPerson || '-'}</div>
-                      <div className="font-mono text-slate-500">{s.mobile} · {s.paymentTermsDays}d</div>
-                    </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
-                      {formatINR(s.openingBalance)} {s.balanceType.toUpperCase()}
-                    </td>
-                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                filtered.map((s) => {
+                  const renderSupplierCell = (col: (typeof visibleSupplierCols)[number], idx: number) => {
+                    const colKey = col.key;
+                    const pad = idx === 0 ? 'px-4' : 'px-3';
+                    switch (colKey) {
+                      case 'supplierName':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <div className="font-semibold text-slate-900">{s.supplierName}</div>
+                            <div className="text-slate-500">{s.address || '-'}</div>
+                          </td>
+                        );
+                      case 'supplierType':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} capitalize text-slate-700`}>
+                            {s.supplierType.replace(/_/g, ' ')}
+                          </td>
+                        );
+                      case 'gstin':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-700`}>
+                            {s.gstin || '-'}
+                          </td>
+                        );
+                      case 'contact':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad}`}>
+                            <div>{s.contactPerson || '-'}</div>
+                            <div className="font-mono text-slate-500">
+                              {s.mobile} · {s.paymentTermsDays}d
+                            </div>
+                          </td>
+                        );
+                      case 'openingBalance':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-900`}>
+                            {formatINR(s.openingBalance)} {s.balanceType.toUpperCase()}
+                          </td>
+                        );
+                      case 'paymentTermsDays':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-700`}>
+                            {s.paymentTermsDays} days
+                          </td>
+                        );
+                      case 'status':
+                        return (
+                          <td key={colKey} className={`py-2.5 ${pad} capitalize font-medium text-slate-700`}>
+                            {s.status}
+                          </td>
+                        );
+                      default:
+                        return (
+                          <td
+                            key={colKey}
+                            className={`py-2.5 ${pad} text-slate-700 ${
+                              col.align === 'right'
+                                ? 'text-right font-mono tabular-nums'
+                                : col.align === 'center'
+                                ? 'text-center'
+                                : ''
+                            }`}
+                          >
+                            {formatCustomFieldCellValue(s.customFields?.[colKey])}
+                          </td>
+                        );
+                    }
+                  };
+                  return (
+                    <tr key={s.id} className="hover:bg-slate-50/80">
+                      {visibleSupplierCols.map((col, idx) => renderSupplierCell(col, idx))}
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setPrintTarget(s)}
+                        title={`Print ${s.supplierName} profile`}
+                        className="p-1.5 text-slate-500 hover:text-indigo-700 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                      </button>
                       {hasPermission('masters.write') && (
                         <button type="button" onClick={() => openEdit(s)} className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer">
                           <Pencil className="w-3.5 h-3.5" />
@@ -282,7 +437,8 @@ export function SuppliersMasterView() {
                       )}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -313,47 +469,137 @@ export function SuppliersMasterView() {
             )}
             {error && <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>}
             <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Supplier / Pump Name *</label>
-                  <input required value={form.supplierName} onChange={(e) => setForm({ ...form, supplierName: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
-                  <select value={form.supplierType} onChange={(e) => setForm({ ...form, supplierType: e.target.value as any })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300">
-                    <option value="fuel_pump">Fuel Pump / Diesel Bunk</option>
-                    <option value="workshop">Workshop / Repair</option>
-                    <option value="tyre_vendor">Tyre Vendor</option>
-                    <option value="spare_parts">Spare Parts</option>
-                    <option value="market_vehicle_owner">Market Vehicle Owner</option>
-                    <option value="other">Other</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">GSTIN</label>
-                  <input value={form.gstin} onChange={(e) => setForm({ ...form, gstin: e.target.value.toUpperCase() })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 uppercase" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Contact Person</label>
-                  <input value={form.contactPerson} onChange={(e) => setForm({ ...form, contactPerson: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Mobile *</label>
-                  <input required value={form.mobile} onChange={(e) => setForm({ ...form, mobile: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Payment Terms (Days)</label>
-                  <input type="number" min={0} value={form.paymentTermsDays} onChange={(e) => setForm({ ...form, paymentTermsDays: Number(e.target.value) })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Opening Balance (₹)</label>
-                  <input type="number" step="0.01" value={form.openingBalance} onChange={(e) => setForm({ ...form, openingBalance: e.target.value })} className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300" />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
-                  <textarea rows={2} value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} className="w-full px-3 py-2 text-xs rounded-md border border-slate-300" />
-                </div>
-              </div>
+              <DynamicFieldsGrid
+                config={editingId ? supplierTemplate.editConfig : supplierTemplate.entryConfig}
+                customFields={customFields}
+                onCustomFieldChange={(key, val) => setCustomFields((prev) => ({ ...prev, [key]: val }))}
+                renderField={({ field, inputClassName, style }) => {
+                  switch (field.key) {
+                    case 'supplierName':
+                      return (
+                        <input
+                          required={field.required}
+                          value={form.supplierName}
+                          onChange={(e) => setForm({ ...form, supplierName: e.target.value })}
+                          style={style}
+                          className={inputClassName}
+                        />
+                      );
+                    case 'supplierType':
+                      return (
+                        <select
+                          value={form.supplierType}
+                          onChange={(e) => setForm({ ...form, supplierType: e.target.value as any })}
+                          style={style}
+                          className={inputClassName}
+                        >
+                          <option value="fuel_pump">Fuel Pump / Diesel Bunk</option>
+                          <option value="workshop">Workshop / Repair</option>
+                          <option value="tyre_vendor">Tyre Vendor</option>
+                          <option value="spare_parts">Spare Parts</option>
+                          <option value="market_vehicle_owner">Market Vehicle Owner</option>
+                          <option value="other">Other</option>
+                        </select>
+                      );
+                    case 'gstin':
+                      return (
+                        <input
+                          value={form.gstin}
+                          onChange={(e) => setForm({ ...form, gstin: e.target.value.toUpperCase() })}
+                          style={style}
+                          className={`${inputClassName} font-mono uppercase`}
+                        />
+                      );
+                    case 'contactPerson':
+                      return (
+                        <input
+                          value={form.contactPerson}
+                          onChange={(e) => setForm({ ...form, contactPerson: e.target.value })}
+                          style={style}
+                          className={inputClassName}
+                        />
+                      );
+                    case 'mobile':
+                      return (
+                        <input
+                          required={field.required}
+                          value={form.mobile}
+                          onChange={(e) => setForm({ ...form, mobile: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'email':
+                      return (
+                        <input
+                          type="email"
+                          value={form.email}
+                          onChange={(e) => setForm({ ...form, email: e.target.value })}
+                          style={style}
+                          className={inputClassName}
+                        />
+                      );
+                    case 'paymentTermsDays':
+                      return (
+                        <input
+                          type="number"
+                          min={0}
+                          value={form.paymentTermsDays}
+                          onChange={(e) => setForm({ ...form, paymentTermsDays: Number(e.target.value) })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'openingBalance':
+                      return (
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={form.openingBalance}
+                          onChange={(e) => setForm({ ...form, openingBalance: e.target.value })}
+                          style={style}
+                          className={`${inputClassName} font-mono`}
+                        />
+                      );
+                    case 'balanceType':
+                      return (
+                        <select
+                          value={form.balanceType}
+                          onChange={(e) => setForm({ ...form, balanceType: e.target.value as 'cr' | 'dr' })}
+                          style={style}
+                          className={inputClassName}
+                        >
+                          <option value="cr">Cr (Payable)</option>
+                          <option value="dr">Dr (Advance)</option>
+                        </select>
+                      );
+                    case 'address':
+                      return (
+                        <textarea
+                          rows={2}
+                          value={form.address}
+                          onChange={(e) => setForm({ ...form, address: e.target.value })}
+                          style={style}
+                          className={inputClassName}
+                        />
+                      );
+                    case 'status':
+                      return (
+                        <select
+                          value={form.status}
+                          onChange={(e) => setForm({ ...form, status: e.target.value as 'active' | 'inactive' })}
+                          style={style}
+                          className={inputClassName}
+                        >
+                          <option value="active">Active</option>
+                          <option value="inactive">Inactive</option>
+                        </select>
+                      );
+                    default:
+                      return null;
+                  }
+                }}
+              />
               <div className="pt-4 border-t border-slate-200 flex justify-end gap-2">
                 <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">Cancel</button>
                 <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
@@ -361,6 +607,85 @@ export function SuppliersMasterView() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {printTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setPrintTarget(null)}
+        >
+          <div
+            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full my-auto shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between no-print">
+              <span className="font-semibold text-xs">
+                Supplier Profile Print — {printTarget.supplierName}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadDynamicModulePdf({
+                      companyName: erp?.activeCompany.name || 'Transport Company',
+                      companyAddress: [erp?.activeCompany.address, erp?.activeCompany.city, erp?.activeCompany.state]
+                        .filter(Boolean)
+                        .join(', '),
+                      companyGstin: erp?.activeCompany.gstin,
+                      companyPhone: erp?.activeCompany.phone,
+                      refBadge: printTarget.gstin || printTarget.mobile,
+                      values: {
+                        supplierName: printTarget.supplierName,
+                        supplierType: printTarget.supplierType.replace(/_/g, ' '),
+                        gstin: printTarget.gstin || '-',
+                        mobile: printTarget.mobile,
+                        address: printTarget.address || '-',
+                      },
+                      customFields: printTarget.customFields || {},
+                      printConfig: supplierTemplate.printConfig,
+                      fileName: `Supplier_${printTarget.supplierName.replace(/\s+/g, '_')}.pdf`,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrintTarget(null)}
+                  className="p-1 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-5 bg-slate-100 print:p-0 print:bg-white">
+              <DynamicPrintDocument
+                printConfig={supplierTemplate.printConfig}
+                company={erp?.activeCompany}
+                logoUrl={branding.logoUrl}
+                signatureUrl={branding.signatureUrl}
+                values={{
+                  supplierName: printTarget.supplierName,
+                  supplierType: printTarget.supplierType.replace(/_/g, ' '),
+                  gstin: printTarget.gstin || '-',
+                  mobile: printTarget.mobile,
+                  address: printTarget.address || '-',
+                }}
+                customFields={printTarget.customFields || {}}
+              />
+            </div>
           </div>
         </div>
       )}
