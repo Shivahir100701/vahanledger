@@ -3,6 +3,10 @@ export type RoleKey =
   | 'super_erp_expert'
   | 'central_billing_specialist'
   | 'dispatcher'
+  | 'port_employee'
+  | 'office_employee'
+  | 'workshop_operator'
+  | 'maintenance_staff'
   | 'accountant'
   | 'fleet_manager'
   | 'viewer';
@@ -71,6 +75,45 @@ export const ROLE_DEFINITIONS: Record<
       'ai.use',
     ],
   },
+  port_employee: {
+    label: 'Port / Kandla Employee',
+    description: 'Manages Kandla yard availability, loading plans, LR generation, driver advance requests, and port dispatch.',
+    permissions: [
+      'masters.view',
+      'operations.view',
+      'operations.write',
+    ],
+  },
+  office_employee: {
+    label: 'Office Employee',
+    description: 'Manages LR register, POD receipt, unloading entries, customer/party masters, freight billing prep, and follow-ups.',
+    permissions: [
+      'dashboard.view',
+      'masters.view',
+      'masters.write',
+      'operations.view',
+      'operations.write',
+      'finance.view',
+    ],
+  },
+  workshop_operator: {
+    label: 'Workshop Operator',
+    description: 'Handles vehicle maintenance jobs, breakdown logs, spare parts/inventory, and repair bills.',
+    permissions: [
+      'masters.view',
+      'operations.view',
+      'operations.write',
+    ],
+  },
+  maintenance_staff: {
+    label: 'Maintenance & Compliance Staff',
+    description: 'Tracks vehicle fitness, insurance, national permit, PUC, tax renewals, and compliance alerts.',
+    permissions: [
+      'masters.view',
+      'masters.write',
+      'operations.view',
+    ],
+  },
   dispatcher: {
     label: 'Traffic / LR Dispatcher',
     description: 'Creates LRs, manages loading/unloading, diesel slips, and vehicle assignments.',
@@ -83,8 +126,8 @@ export const ROLE_DEFINITIONS: Record<
     ],
   },
   accountant: {
-    label: 'Accountant',
-    description: 'Manages billing, settlements, ledgers, expenses, and financial reporting.',
+    label: 'Accounts Employee / Accountant',
+    description: 'Manages billing, settlements, ledgers, expenses, GST/TDS, and financial reporting.',
     permissions: [
       'dashboard.view',
       'masters.view',
@@ -112,6 +155,100 @@ export const ROLE_DEFINITIONS: Record<
     description: 'Read-only visibility across dashboards, registers, and reports.',
     permissions: ['dashboard.view', 'masters.view', 'operations.view', 'finance.view'],
   },
+};
+
+export const VEHICLE_STATUS_LIFECYCLE = [
+  { key: 'available', label: 'Available', shortLabel: 'Available', tone: 'emerald' as const },
+  { key: 'at_kandla', label: 'At Kandla / Loading Yard', shortLabel: 'At Kandla', tone: 'sky' as const },
+  { key: 'loaded', label: 'Loaded', shortLabel: 'Loaded', tone: 'blue' as const },
+  { key: 'in_transit', label: 'In Transit', shortLabel: 'In Transit', tone: 'indigo' as const },
+  { key: 'at_destination', label: 'At Destination', shortLabel: 'At Dest.', tone: 'amber' as const },
+  { key: 'returning', label: 'Returning Empty', shortLabel: 'Returning', tone: 'violet' as const },
+  { key: 'under_maintenance', label: 'Under Maintenance', shortLabel: 'Maintenance', tone: 'rose' as const },
+  { key: 'inactive', label: 'Inactive', shortLabel: 'Inactive', tone: 'slate' as const },
+] as const;
+
+export type VehicleStatusKey = (typeof VEHICLE_STATUS_LIFECYCLE)[number]['key'];
+
+export const ACTIVE_TRIP_VEHICLE_STATUSES = [
+  'loaded',
+  'in_transit',
+  'at_destination',
+  'returning',
+  'running',
+] as const;
+
+export function normalizeVehicleStatus(raw?: string | null): VehicleStatusKey {
+  const s = (raw || '').trim().toLowerCase();
+  if (s === 'idle' || s === 'available' || s === 'free') return 'available';
+  if (s === 'running' || s === 'in_transit' || s === 'transit') return 'in_transit';
+  if (s === 'maintenance' || s === 'under_maintenance' || s === 'workshop') return 'under_maintenance';
+  if (
+    s === 'at_kandla' ||
+    s === 'loaded' ||
+    s === 'at_destination' ||
+    s === 'returning' ||
+    s === 'inactive'
+  ) {
+    return s;
+  }
+  return 'available';
+}
+
+export function getVehicleStatusMeta(raw?: string | null) {
+  const normalized = normalizeVehicleStatus(raw);
+  return (
+    VEHICLE_STATUS_LIFECYCLE.find((v) => v.key === normalized) || VEHICLE_STATUS_LIFECYCLE[0]
+  );
+}
+
+export const FREIGHT_RATE_BASES = [
+  { key: 'loading_weight', label: 'Loading Weight (Per MT)' },
+  { key: 'unloading_weight', label: 'Unloading Weight (Per MT)' },
+  { key: 'fixed_trip', label: 'Fixed Trip Rate' },
+  { key: 'lower_of_loading_unloading', label: 'Lower of Loading / Unloading Weight' },
+  { key: 'per_mt', label: 'Per MT (Legacy)' },
+  { key: 'per_trip', label: 'Per Trip (Legacy)' },
+  { key: 'per_km', label: 'Per KM (Legacy)' },
+] as const;
+
+export const INDIAN_GST_STATE_CODES_MAP: Record<string, string> = {
+  '01': 'Jammu and Kashmir',
+  '02': 'Himachal Pradesh',
+  '03': 'Punjab',
+  '04': 'Chandigarh',
+  '05': 'Uttarakhand',
+  '06': 'Haryana',
+  '07': 'Delhi',
+  '08': 'Rajasthan',
+  '09': 'Uttar Pradesh',
+  '10': 'Bihar',
+  '11': 'Sikkim',
+  '12': 'Arunachal Pradesh',
+  '13': 'Nagaland',
+  '14': 'Manipur',
+  '15': 'Mizoram',
+  '16': 'Tripura',
+  '17': 'Meghalaya',
+  '18': 'Assam',
+  '19': 'West Bengal',
+  '20': 'Jharkhand',
+  '21': 'Odisha',
+  '22': 'Chhattisgarh',
+  '23': 'Madhya Pradesh',
+  '24': 'Gujarat',
+  '26': 'Dadra and Nagar Haveli and Daman and Diu',
+  '27': 'Maharashtra',
+  '29': 'Karnataka',
+  '30': 'Goa',
+  '31': 'Lakshadweep',
+  '32': 'Kerala',
+  '33': 'Tamil Nadu',
+  '34': 'Puducherry',
+  '35': 'Andaman and Nicobar Islands',
+  '36': 'Telangana',
+  '37': 'Andhra Pradesh',
+  '38': 'Ladakh',
 };
 
 export const REFERENCE_MASTER_TYPES = [
@@ -179,8 +316,12 @@ export const ERP_TAB_PERMISSIONS: Record<string, PermissionKey> = {
   vehicles: 'masters.view',
   drivers: 'masters.view',
   other_masters: 'masters.view',
+  orders_planning: 'operations.view',
   lrs: 'operations.view',
   diesel: 'operations.view',
+  route_map: 'operations.view',
+  integrations: 'operations.view',
+  reconciliation: 'operations.view',
   accounting: 'finance.view',
   company: 'company.manage',
   form_config: 'company.manage',
@@ -190,14 +331,20 @@ export const ERP_TAB_PERMISSIONS: Record<string, PermissionKey> = {
 
 export const ERP_TAB_ORDER = [
   'dashboard',
+  'orders_planning',
   'lrs',
   'diesel',
+  'route_map',
+  'integrations',
+  'reconciliation',
   'customers',
   'suppliers',
   'vehicles',
   'drivers',
   'other_masters',
   'accounting',
+  'reports',
+  'approver_inbox',
   'ai_assistant',
   'company',
   'form_config',
@@ -220,6 +367,20 @@ export function hasTabAccess(
   if (tabId === 'developer_tools') {
     return Boolean(options?.isOwner);
   }
+  if (tabId === 'reports') {
+    return (
+      hasPermission('dashboard.view') ||
+      hasPermission('finance.view') ||
+      hasPermission('operations.view')
+    );
+  }
+  if (tabId === 'approver_inbox') {
+    return (
+      hasPermission('operations.write') ||
+      hasPermission('finance.write') ||
+      hasPermission('company.manage')
+    );
+  }
   if (tabId.startsWith('custom:')) {
     const key = tabId.slice('custom:'.length);
     return Boolean(options?.customModuleKeys?.has(key));
@@ -240,4 +401,5 @@ export function getFirstAllowedTab(
   }
   return 'dashboard';
 }
+
 

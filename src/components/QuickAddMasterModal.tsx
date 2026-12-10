@@ -490,7 +490,7 @@ export function QuickAddMasterModal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-3 sm:p-5 overflow-y-auto no-print"
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-900/60 dark:bg-slate-950/80 backdrop-blur-xs p-3 sm:p-5 overflow-y-auto no-print"
       role="dialog"
       aria-modal="true"
       aria-label={resolvedTitle}
@@ -500,13 +500,13 @@ export function QuickAddMasterModal({
       onClick={(e) => e.stopPropagation()}
     >
       <div
-        className="w-full max-w-lg bg-white rounded-xl border border-slate-300 shadow-2xl overflow-hidden my-auto"
+        className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl border border-slate-300 dark:border-slate-700 shadow-2xl overflow-hidden my-auto"
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between gap-2">
+        <div className="px-5 py-3.5 bg-slate-900 dark:bg-slate-950 border-b border-slate-800 text-white flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-blue-600 text-white shrink-0">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-md bg-[var(--vl-accent)] text-white shrink-0">
               <Plus className="w-3.5 h-3.5" />
             </span>
             <h3 className="font-display text-sm font-bold truncate">{resolvedTitle}</h3>
@@ -522,9 +522,9 @@ export function QuickAddMasterModal({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-3.5 text-xs">
+        <form onSubmit={handleSubmit} className="p-5 space-y-3.5 text-xs text-slate-800 dark:text-slate-200 [&_input]:bg-white [&_input]:dark:bg-slate-950 [&_input]:text-slate-900 [&_input]:dark:text-slate-100 [&_input]:border-slate-300 [&_input]:dark:border-slate-700 [&_input]:placeholder:text-slate-400 [&_input]:dark:placeholder:text-slate-500 [&_select]:bg-white [&_select]:dark:bg-slate-950 [&_select]:text-slate-900 [&_select]:dark:text-slate-100 [&_select]:border-slate-300 [&_select]:dark:border-slate-700">
           {error && (
-            <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 font-medium">
+            <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300 font-medium">
               {error}
             </div>
           )}
@@ -532,7 +532,7 @@ export function QuickAddMasterModal({
           {masterKind === 'customer' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Customer Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Customer Name *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -547,7 +547,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Company / Billing Legal Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Company / Billing Legal Name *</label>
                 <input
                   required
                   value={custCompany}
@@ -560,7 +560,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Mobile *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mobile *</label>
                 <input
                   required
                   value={custMobile}
@@ -570,7 +570,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">GSTIN</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">GSTIN</label>
                 <input
                   value={custGstin}
                   onChange={(e) => setCustGstin(e.target.value.toUpperCase())}
@@ -579,7 +579,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Contact Person</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Contact Person</label>
                 <input
                   value={custContact}
                   onChange={(e) => setCustContact(e.target.value)}
@@ -587,7 +587,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Email</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Email</label>
                 <input
                   type="email"
                   value={custEmail}
@@ -596,7 +596,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Billing Address</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Billing Address</label>
                 <input
                   value={custAddress}
                   onChange={(e) => setCustAddress(e.target.value)}
@@ -610,7 +610,7 @@ export function QuickAddMasterModal({
           {masterKind === 'party' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Party Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Party Name *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -621,7 +621,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Party Role</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Party Role</label>
                 <select
                   value={partyType}
                   onChange={(e) => setPartyType(e.target.value as any)}
@@ -633,7 +633,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">GSTIN</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">GSTIN</label>
                 <input
                   value={partyGstin}
                   onChange={(e) => setPartyGstin(e.target.value.toUpperCase())}
@@ -642,7 +642,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">City</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">City</label>
                 <input
                   value={partyCity}
                   onChange={(e) => setPartyCity(e.target.value)}
@@ -651,7 +651,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Mobile</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mobile</label>
                 <input
                   value={partyMobile}
                   onChange={(e) => setPartyMobile(e.target.value)}
@@ -660,7 +660,7 @@ export function QuickAddMasterModal({
               </div>
               {customers.length > 0 && (
                 <div className="sm:col-span-2">
-                  <label className="block font-medium text-slate-700 mb-1">
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Linked Billing Customer (Optional)
                   </label>
                   <select
@@ -683,7 +683,7 @@ export function QuickAddMasterModal({
           {masterKind === 'supplier' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Supplier / Pump Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Supplier / Pump Name *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -694,7 +694,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Supplier Type</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Supplier Type</label>
                 <select
                   value={supType}
                   onChange={(e) => setSupType(e.target.value as any)}
@@ -709,7 +709,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Mobile *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mobile *</label>
                 <input
                   required
                   value={supMobile}
@@ -719,7 +719,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">GSTIN</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">GSTIN</label>
                 <input
                   value={supGstin}
                   onChange={(e) => setSupGstin(e.target.value.toUpperCase())}
@@ -728,7 +728,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Contact Person</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Contact Person</label>
                 <input
                   value={supContact}
                   onChange={(e) => setSupContact(e.target.value)}
@@ -736,7 +736,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Address</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Address</label>
                 <input
                   value={supAddress}
                   onChange={(e) => setSupAddress(e.target.value)}
@@ -749,7 +749,7 @@ export function QuickAddMasterModal({
           {masterKind === 'vehicle' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Registration Number *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Registration Number *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -760,7 +760,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Vehicle Type *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Vehicle Type *</label>
                 <input
                   required
                   list="quick-add-vehicle-types"
@@ -778,7 +778,7 @@ export function QuickAddMasterModal({
                 )}
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Owner Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Owner Name *</label>
                 <input
                   required
                   value={vehOwner}
@@ -788,7 +788,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Ownership</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Ownership</label>
                 <select
                   value={vehOwnership}
                   onChange={(e) => setVehOwnership(e.target.value as any)}
@@ -800,7 +800,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Fuel &amp; Capacity (MT)</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Fuel &amp; Capacity (MT)</label>
                 <div className="grid grid-cols-2 gap-2">
                   <select
                     value={vehFuel}
@@ -828,7 +828,7 @@ export function QuickAddMasterModal({
           {masterKind === 'vehicle_owner' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Owner Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Owner Name *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -838,7 +838,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Mobile *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mobile *</label>
                 <input
                   required
                   value={voMobile}
@@ -847,7 +847,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Ownership Type</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Ownership Type</label>
                 <select
                   value={voOwnership}
                   onChange={(e) => setVoOwnership(e.target.value as any)}
@@ -860,7 +860,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Company Name</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Company Name</label>
                 <input
                   value={voCompany}
                   onChange={(e) => setVoCompany(e.target.value)}
@@ -868,7 +868,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">PAN / GSTIN</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">PAN / GSTIN</label>
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     value={voPan}
@@ -890,7 +890,7 @@ export function QuickAddMasterModal({
           {masterKind === 'driver' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Driver Full Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Driver Full Name *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -900,7 +900,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Father&apos;s Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Father&apos;s Name *</label>
                 <input
                   required
                   value={drvFather}
@@ -910,7 +910,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Mobile *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Mobile *</label>
                 <input
                   required
                   value={drvMobile}
@@ -920,7 +920,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Driving Licence No *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Driving Licence No *</label>
                 <input
                   required
                   value={drvLicence}
@@ -930,7 +930,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Salary Basis</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Salary Basis</label>
                 <select
                   value={drvSalaryType}
                   onChange={(e) => setDrvSalaryType(e.target.value as any)}
@@ -944,7 +944,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Salary Rate (₹)</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Salary Rate (₹)</label>
                 <input
                   type="number"
                   step="0.01"
@@ -960,7 +960,7 @@ export function QuickAddMasterModal({
           {masterKind === 'reference' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Master Category</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Master Category</label>
                 <select
                   value={refType}
                   onChange={(e) => setRefType(e.target.value as ReferenceMasterType)}
@@ -974,7 +974,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                   {activeRefMeta?.label || 'Entry'} Name *
                 </label>
                 <input
@@ -987,7 +987,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
                   {activeRefMeta?.codeLabel || 'Code'} (Optional)
                 </label>
                 <input
@@ -1003,7 +1003,7 @@ export function QuickAddMasterModal({
           {masterKind === 'account' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Ledger Code *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Ledger Code *</label>
                 <input
                   ref={firstInputRef}
                   required
@@ -1014,7 +1014,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Account Group *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Account Group *</label>
                 <select
                   value={acctGroup}
                   onChange={(e) => {
@@ -1033,7 +1033,7 @@ export function QuickAddMasterModal({
                 </select>
               </div>
               <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Account Name *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Account Name *</label>
                 <input
                   required
                   value={acctName}
@@ -1043,7 +1043,7 @@ export function QuickAddMasterModal({
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Sub-Type *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Sub-Type *</label>
                 <input
                   required
                   value={acctSubType}
@@ -1054,7 +1054,7 @@ export function QuickAddMasterModal({
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">Opening Bal</label>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Opening Bal</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1065,7 +1065,7 @@ export function QuickAddMasterModal({
                   />
                 </div>
                 <div>
-                  <label className="block font-medium text-slate-700 mb-1">Side</label>
+                  <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Side</label>
                   <select
                     value={acctOpeningSide}
                     onChange={(e) => setAcctOpeningSide(e.target.value as 'Dr' | 'Cr')}
@@ -1079,19 +1079,19 @@ export function QuickAddMasterModal({
             </div>
           )}
 
-          <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+          <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
             <button
               type="button"
               disabled={saving}
               onClick={onClose}
-              className="px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 font-medium hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white font-semibold cursor-pointer disabled:opacity-60"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{saving ? 'Saving...' : 'Save & Select'}</span>

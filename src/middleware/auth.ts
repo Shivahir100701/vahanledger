@@ -2,7 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { DecodedIdToken } from 'firebase-admin/auth';
 import { and, eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { db } from '../db/index.ts';
+import { db, isTransientDbError, withDbRetry } from '../db/index.ts';
 import { companies, userCompanyRoles, users } from '../db/schema.ts';
 import { ensureUserHasCompany, syncAuthenticatedUser } from '../db/erp-repo.ts';
 import { PermissionKey, ROLE_DEFINITIONS, RoleKey } from '../shared/erp-types.ts';
@@ -31,10 +31,16 @@ export const requireAuth = async (
     return res.status(401).json({ error: 'Invalid authorization header.' });
   }
 
+  let decoded: DecodedIdToken;
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    decoded = await adminAuth.verifyIdToken(token);
     req.firebaseUser = decoded;
+  } catch (error) {
+    console.error('[Auth Middleware] Token verification failed:', error);
+    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+  }
 
+  try {
     const dbUser = await syncAuthenticatedUser({
       uid: decoded.uid,
       email: decoded.email || `${decoded.uid}@users.vahanledger.local`,
@@ -42,7 +48,9 @@ export const requireAuth = async (
     });
 
     if (dbUser.status !== 'active') {
-      return res.status(403).json({ error: 'Your ERP account has been deactivated. Contact your administrator.' });
+      return res.status(403).json({
+        error: 'Your ERP account has been deactivated. Contact your administrator.',
+      });
     }
 
     req.dbUser = dbUser;
@@ -60,11 +68,13 @@ export const requireAuth = async (
       if (match) {
         selected = match;
       } else if (dbUser.isSuperAdmin) {
-        const [comp] = await db
-          .select()
-          .from(companies)
-          .where(eq(companies.id, requestedCompanyId))
-          .limit(1);
+        const [comp] = await withDbRetry(() =>
+          db
+            .select()
+            .from(companies)
+            .where(eq(companies.id, requestedCompanyId))
+            .limit(1)
+        );
         if (comp) {
           req.companyId = comp.id;
           req.activeCompany = comp;
@@ -80,19 +90,27 @@ export const requireAuth = async (
 
     req.companyId = selected.company.id;
     req.activeCompany = selected.company;
-    const roleKey = (selected.roleRow.role as RoleKey) in ROLE_DEFINITIONS
-      ? (selected.roleRow.role as RoleKey)
-      : 'viewer';
+    const roleKey =
+      (selected.roleRow.role as RoleKey) in ROLE_DEFINITIONS
+        ? (selected.roleRow.role as RoleKey)
+        : 'viewer';
     req.activeRole = roleKey;
-    const storedPerms = Array.isArray(selected.roleRow.permissions) && selected.roleRow.permissions.length > 0
-      ? (selected.roleRow.permissions as PermissionKey[])
-      : ROLE_DEFINITIONS[roleKey].permissions;
+    const storedPerms =
+      Array.isArray(selected.roleRow.permissions) && selected.roleRow.permissions.length > 0
+        ? (selected.roleRow.permissions as PermissionKey[])
+        : ROLE_DEFINITIONS[roleKey].permissions;
     req.permissions = storedPerms;
 
     return next();
   } catch (error) {
-    console.error('[Auth Middleware] Token verification or user sync failed:', error);
-    return res.status(401).json({ error: 'Session expired or invalid. Please sign in again.' });
+    console.error('[Auth Middleware] User sync or workspace lookup failed:', error);
+    const status = isTransientDbError(error) ? 503 : 500;
+    return res.status(status).json({
+      error:
+        status === 503
+          ? 'Database connection is waking up. Please retry in a moment.'
+          : 'Unable to load your ERP profile. Please try again.',
+    });
   }
 };
 
@@ -111,16 +129,18 @@ export const requirePermission = (permission: PermissionKey) => {
 };
 
 export const verifyTenantAccess = async (userId: number, companyId: number) => {
-  const rows = await db
-    .select()
-    .from(userCompanyRoles)
-    .where(
-      and(
-        eq(userCompanyRoles.userId, userId),
-        eq(userCompanyRoles.companyId, companyId),
-        eq(userCompanyRoles.status, 'active')
+  const rows = await withDbRetry(() =>
+    db
+      .select()
+      .from(userCompanyRoles)
+      .where(
+        and(
+          eq(userCompanyRoles.userId, userId),
+          eq(userCompanyRoles.companyId, companyId),
+          eq(userCompanyRoles.status, 'active')
+        )
       )
-    )
-    .limit(1);
+      .limit(1)
+  );
   return rows.length > 0;
 };

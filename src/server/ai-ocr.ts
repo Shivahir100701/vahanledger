@@ -603,7 +603,8 @@ const MODULE_SCHEMAS: Record<OcrModule, string> = {
     "terminalJetty": "string (from Terminal / Jetty if mentioned)",
     "tankNumber": "string (from TANK No. / Tank No / Storage Tank)",
     "billOfEntry": "string (from B/E. NO. / B/E No / BE No / Bill of Entry)",
-    "remarks": "string (any additional notes, seal no, value of goods, or instructions)"
+    "additionalDocDetails": "string (any Gate Pass, Seal No., Invoice No., Shipping Bill, Container No., or additional port/terminal references)",
+    "remarks": "string (any additional notes, value of goods, or instructions)"
   }`,
   purchase_bill: `{
     "supplierName": "string (vendor/seller business name)",
@@ -961,7 +962,7 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
       }
     };
 
-    // 1. Match Vehicle by registration number
+    // 1. Match Vehicle by registration number (strict threshold to prevent silent wrong vehicle selection)
     const rawVeh = fields.vehicleNumber || fields.registrationNumber;
     if (rawVeh) {
       const m = buildMasterMatch({
@@ -973,13 +974,13 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
         getSubLabel: (v) => `${v.vehicleType} · ${v.ownerName}`,
         historyMappings: mappingsByType('vehicle'),
         minCandidateScore: 0.6,
-        autoSelectThreshold: 0.78,
+        autoSelectThreshold: 0.88,
         codeMode: true,
       });
       registerMatchResult('vehicle', 'vehicleId', 'vehicleNumber', m, 'Vehicle');
     }
 
-    // 2. Match Consignor (Sender)
+    // 2. Match Consignor (Sender) — require >=0.84 confidence for auto-selection; flag lower as suggested/ambiguous
     if (fields.consignorName) {
       const consignorItems = partyRows.filter(
         (p) => p.partyType === 'consignor' || p.partyType === 'both'
@@ -993,7 +994,7 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
         getSubLabel: (p) => [p.city, p.gstin].filter(Boolean).join(' · ') || 'Consignor Master',
         historyMappings: mappingsByType('consignor'),
         minCandidateScore: 0.48,
-        autoSelectThreshold: 0.72,
+        autoSelectThreshold: 0.84,
       });
       registerMatchResult('consignor', 'consignorId', null, m, 'Consignor');
     }
@@ -1012,7 +1013,7 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
         getSubLabel: (p) => [p.city, p.gstin].filter(Boolean).join(' · ') || 'Consignee Master',
         historyMappings: mappingsByType('consignee'),
         minCandidateScore: 0.48,
-        autoSelectThreshold: 0.72,
+        autoSelectThreshold: 0.84,
       });
       registerMatchResult('consignee', 'consigneeId', null, m, 'Consignee');
     }
@@ -1043,7 +1044,7 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
             getSubLabel: (c) => c.gstin || c.mobile,
             historyMappings: mappingsByType('customer'),
             minCandidateScore: 0.48,
-            autoSelectThreshold: 0.72,
+            autoSelectThreshold: 0.84,
           });
         }
       }
@@ -1125,7 +1126,7 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
           getSubLabel: (c) => c.gstin || c.mobile,
           historyMappings: mappingsByType('customer'),
           minCandidateScore: 0.48,
-          autoSelectThreshold: 0.72,
+          autoSelectThreshold: 0.84,
         });
         registerMatchResult('customer', 'customerId', null, m, 'Billing Customer');
       }
@@ -1439,5 +1440,218 @@ Extract all records from all ${batchFiles.length} uploaded document(s) now into 
     records: enrichedRecords,
     model: usedModel,
     filesProcessed: params.files.length,
+  };
+}
+
+/**
+ * Deterministic master-matching helper for LR OCR records (reuses exact same
+ * fuzzy matching thresholds, uncertainty flags, and Consignor -> Billing Customer cascade).
+ */
+export async function matchExtractedLrAgainstMasters(
+  companyId: number,
+  rawFields: Record<string, any>
+): Promise<{
+  fields: Record<string, any>;
+  matchedMasters: Record<string, MasterMatch>;
+  warnings: string[];
+  needsConfirmation: boolean;
+}> {
+  const [vehicleRows, driverRows, customerRows, partyRows, refRows, mappingRows] =
+    await Promise.all([
+      db.select().from(vehicles).where(eq(vehicles.companyId, companyId)),
+      db.select().from(drivers).where(eq(drivers.companyId, companyId)),
+      db.select().from(customers).where(eq(customers.companyId, companyId)),
+      db.select().from(consignorsConsignees).where(eq(consignorsConsignees.companyId, companyId)),
+      db.select().from(referenceMasters).where(eq(referenceMasters.companyId, companyId)),
+      db.select().from(ocrMasterMappings).where(eq(ocrMasterMappings.companyId, companyId)),
+    ]);
+
+  const fields: Record<string, any> = { ...rawFields };
+  const matchedMasters: Record<string, MasterMatch> = {};
+  const warnings: string[] = [];
+  const mappingsByType = (t: string) => mappingRows.filter((m) => m.masterType === t);
+
+  const register = (
+    key: string,
+    idKey: string | null,
+    labelKey: string | null,
+    match: MasterMatch | null,
+    entityName: string
+  ) => {
+    if (!match) return;
+    matchedMasters[key] = match;
+    if (match.status === 'exact' || match.status === 'high_confidence') {
+      if (idKey && match.id !== undefined) fields[idKey] = String(match.id);
+      if (labelKey && match.label) fields[labelKey] = match.label;
+    } else {
+      if (idKey) delete fields[idKey];
+      warnings.push(
+        `${entityName} "${match.rawExtracted}" requires manual confirmation (${match.status}, score ${Math.round(match.score * 100)}%).`
+      );
+    }
+  };
+
+  if (fields.vehicleNumber) {
+    register(
+      'vehicle',
+      'vehicleId',
+      'vehicleNumber',
+      buildMasterMatch({
+        raw: fields.vehicleNumber,
+        items: vehicleRows,
+        getTexts: (v) => [v.registrationNumber],
+        getId: (v) => v.id,
+        getLabel: (v) => v.registrationNumber,
+        historyMappings: mappingsByType('vehicle'),
+        minCandidateScore: 0.6,
+        autoSelectThreshold: 0.88,
+        codeMode: true,
+      }),
+      'Vehicle'
+    );
+  }
+
+  if (fields.consignorName) {
+    const consignorItems = partyRows.filter((p) => p.partyType === 'consignor' || p.partyType === 'both');
+    register(
+      'consignor',
+      'consignorId',
+      null,
+      buildMasterMatch({
+        raw: fields.consignorName,
+        items: consignorItems,
+        getTexts: (p) => [p.name, p.city ? `${p.name} ${p.city}` : null],
+        getId: (p) => p.id,
+        getLabel: (p) => p.name,
+        historyMappings: mappingsByType('consignor'),
+        minCandidateScore: 0.48,
+        autoSelectThreshold: 0.84,
+      }),
+      'Consignor'
+    );
+  }
+
+  if (fields.consigneeName) {
+    const consigneeItems = partyRows.filter((p) => p.partyType === 'consignee' || p.partyType === 'both');
+    register(
+      'consignee',
+      'consigneeId',
+      null,
+      buildMasterMatch({
+        raw: fields.consigneeName,
+        items: consigneeItems,
+        getTexts: (p) => [p.name, p.city ? `${p.name} ${p.city}` : null],
+        getId: (p) => p.id,
+        getLabel: (p) => p.name,
+        historyMappings: mappingsByType('consignee'),
+        minCandidateScore: 0.48,
+        autoSelectThreshold: 0.84,
+      }),
+      'Consignee'
+    );
+  }
+
+  if (fields.customerName) {
+    register(
+      'customer',
+      'customerId',
+      null,
+      buildMasterMatch({
+        raw: fields.customerName,
+        items: customerRows,
+        getTexts: (c) => [c.customerName, c.companyName],
+        getId: (c) => c.id,
+        getLabel: (c) => c.customerName,
+        historyMappings: mappingsByType('customer'),
+        minCandidateScore: 0.48,
+        autoSelectThreshold: 0.84,
+      }),
+      'Billing Customer'
+    );
+  } else if (fields.consignorId || fields.consignorName) {
+    const matchedConsignor = fields.consignorId
+      ? partyRows.find((p) => p.id === Number(fields.consignorId))
+      : undefined;
+    if (matchedConsignor?.linkedCustomerId) {
+      const c = customerRows.find((x) => x.id === matchedConsignor.linkedCustomerId);
+      if (c) {
+        fields.customerId = String(c.id);
+        matchedMasters.customer = {
+          id: c.id,
+          value: String(c.id),
+          label: c.customerName,
+          rawExtracted: `Auto-selected from Consignor: ${matchedConsignor.name}`,
+          score: 1,
+          matchType: 'exact',
+          status: 'exact',
+          candidates: [{ id: c.id, value: String(c.id), label: c.customerName, score: 1, matchType: 'exact' }],
+        };
+      }
+    }
+    if (!fields.customerId) {
+      register(
+        'customer',
+        'customerId',
+        null,
+        buildMasterMatch({
+          raw: matchedConsignor?.name || fields.consignorName,
+          items: customerRows,
+          getTexts: (c) => [c.customerName, c.companyName],
+          getId: (c) => c.id,
+          getLabel: (c) => c.customerName,
+          historyMappings: mappingsByType('customer'),
+          minCandidateScore: 0.48,
+          autoSelectThreshold: 0.84,
+        }),
+        'Billing Customer'
+      );
+    }
+  }
+
+  if (fields.driverName) {
+    register(
+      'driver',
+      'driverId',
+      null,
+      buildMasterMatch({
+        raw: fields.driverName,
+        items: driverRows,
+        getTexts: (d) => [d.fullName, `${d.fullName} ${d.fatherName}`],
+        getId: (d) => d.id,
+        getLabel: (d) => `${d.fullName} S/o ${d.fatherName}`,
+        historyMappings: mappingsByType('driver'),
+        minCandidateScore: 0.52,
+        autoSelectThreshold: 0.84,
+      }),
+      'Driver'
+    );
+  }
+
+  const productRefs = refRows.filter((r) => r.masterType === 'product');
+  if (fields.productName) {
+    const pm = buildMasterMatch({
+      raw: fields.productName,
+      items: productRefs,
+      getTexts: (r) => [r.name, r.code],
+      getId: (r) => r.id,
+      getLabel: (r) => r.name,
+      historyMappings: mappingsByType('product'),
+      minCandidateScore: 0.52,
+      autoSelectThreshold: 0.82,
+    });
+    if (pm) {
+      matchedMasters.product = pm;
+      if (pm.status === 'exact' || pm.status === 'high_confidence') fields.productName = pm.label;
+    }
+  }
+
+  const hasUncertain = Object.values(matchedMasters).some(
+    (mm) => mm.status === 'ambiguous' || mm.status === 'suggested' || mm.status === 'unmatched'
+  );
+  return {
+    fields,
+    matchedMasters,
+    warnings,
+    needsConfirmation: hasUncertain || warnings.length > 0,
   };
 }

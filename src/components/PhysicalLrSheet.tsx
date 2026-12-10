@@ -1,5 +1,12 @@
-import React from 'react';
-import { EntryLayoutConfig, PrintLayoutConfig } from '../shared/form-config-types';
+import React, { useEffect, useMemo } from 'react';
+import { formatCustomFieldCellValue } from '../lib/api';
+import {
+  EntryLayoutConfig,
+  isVisualHelperFieldType,
+  PrintLayoutConfig,
+} from '../shared/form-config-types';
+import { resolveFieldDefaultValue } from '../shared/builtin-autofill';
+import { DynamicFieldsGrid } from './DynamicFieldsGrid';
 import { SearchableSelect, SelectOption } from './SearchableSelect';
 
 export interface PhysicalLrSheetData {
@@ -64,6 +71,11 @@ export interface PhysicalLrSheetProps {
   printConfig?: PrintLayoutConfig;
   customFields?: Record<string, unknown>;
   onCustomFieldChange?: (key: string, value: unknown) => void;
+  onBatchValuesChange?: (patch: {
+    standardPatch?: Record<string, string>;
+    customPatch?: Record<string, unknown>;
+  }) => void;
+  onValidationStateChange?: (state: { warnings: string[]; blockErrors: string[] }) => void;
   canQuickAdd?: boolean;
   onQuickAddConsignor?: (searchText?: string) => void;
   onQuickAddConsignee?: (searchText?: string) => void;
@@ -127,6 +139,8 @@ export function PhysicalLrSheet({
   printConfig,
   customFields = {},
   onCustomFieldChange,
+  onBatchValuesChange,
+  onValidationStateChange,
   canQuickAdd = false,
   onQuickAddConsignor,
   onQuickAddConsignee,
@@ -184,8 +198,59 @@ export function PhysicalLrSheet({
       ? 'font-mono'
       : 'font-sans';
 
-  const customEntryFields = (entryConfig?.fields || []).filter((f) => f.isCustom && f.visible);
-  const customPrintFields = (printConfig?.fields || []).filter((f) => f.isCustom && f.visible);
+  const customEntryFields = useMemo(
+    () =>
+      (entryConfig?.fields || []).filter(
+        (f) => (f.isCustom || f.key.startsWith('cf_')) && f.visible
+      ),
+    [entryConfig?.fields]
+  );
+  const customPrintFields = useMemo(
+    () =>
+      (printConfig?.fields || []).filter(
+        (f) =>
+          (f.isCustom || f.key.startsWith('cf_')) &&
+          f.visible &&
+          !isVisualHelperFieldType(f.fieldType)
+      ),
+    [printConfig?.fields]
+  );
+
+  const customEntrySubConfig = useMemo<EntryLayoutConfig | null>(() => {
+    if (!entryConfig || customEntryFields.length === 0) return null;
+    return {
+      ...entryConfig,
+      formStyleVariant: 'standard',
+      sections: [
+        {
+          id: 'custom_fields',
+          title: 'Additional Custom Fields',
+          order: 1,
+          columns: 2,
+          spacing: 'compact',
+          visible: true,
+        },
+      ],
+      fields: customEntryFields.map((cf) => ({
+        ...cf,
+        sectionId: 'custom_fields',
+      })),
+    };
+  }, [entryConfig, customEntryFields]);
+
+  useEffect(() => {
+    if (!isEdit || !onCustomFieldChange) return;
+    for (const cf of customEntryFields) {
+      if (isVisualHelperFieldType(cf.fieldType) || cf.fieldType === 'formula' || cf.fieldType === 'autonumber') {
+        continue;
+      }
+      if (customFields[cf.key] !== undefined) continue;
+      const resolved = resolveFieldDefaultValue(cf.defaultValue, cf.fieldType);
+      if (resolved !== undefined) {
+        onCustomFieldChange(cf.key, resolved);
+      }
+    }
+  }, [isEdit, customEntryFields, customFields, onCustomFieldChange]);
 
   return (
     <div
@@ -796,66 +861,44 @@ export function PhysicalLrSheet({
         )}
       </div>
 
-      {/* Custom User-Added Fields Box (When configured in Form Configuration) */}
-      {((isEdit && customEntryFields.length > 0) || (!isEdit && customPrintFields.length > 0)) && (
+      {/* Custom User-Added Fields Box (When configured in Developer Tools / Form Configuration) */}
+      {((isEdit && customEntrySubConfig) || (!isEdit && customPrintFields.length > 0)) && (
         <div
-          className="mt-1.5 border-[1.5px] rounded-md p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-white"
+          className="mt-1.5 border-[1.5px] rounded-md p-2.5 bg-white"
           style={{ borderColor: frameColor }}
         >
-          {isEdit
-            ? customEntryFields.map((cf) => {
-                const val = customFields[cf.key] ?? '';
-                return (
-                  <div key={cf.key} className="grid grid-cols-12 items-center gap-2">
-                    <label className="col-span-5 text-[10.5px] font-medium uppercase tracking-wider text-slate-500">
-                      {cf.label}
-                      {cf.required && <span className="text-red-600 ml-0.5">*</span>}
-                    </label>
-                    <div className="col-span-7">
-                      {cf.fieldType === 'select' ? (
-                        <select
-                          required={cf.required}
-                          value={String(val)}
-                          onChange={(e) => onCustomFieldChange?.(cf.key, e.target.value)}
-                          className={EDIT_TEXT_INPUT_CLS}
-                        >
-                          <option value="">Select...</option>
-                          {(cf.options || []).map((opt) => (
-                            <option key={opt} value={opt}>
-                              {opt}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          type={
-                            cf.fieldType === 'number'
-                              ? 'number'
-                              : cf.fieldType === 'date'
-                              ? 'date'
-                              : 'text'
-                          }
-                          required={cf.required}
-                          value={String(val)}
-                          onChange={(e) => onCustomFieldChange?.(cf.key, e.target.value)}
-                          placeholder={cf.placeholder || cf.label}
-                          className={EDIT_TEXT_INPUT_CLS}
-                        />
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            : customPrintFields.map((cf) => (
+          {isEdit && customEntrySubConfig ? (
+            <DynamicFieldsGrid
+              config={customEntrySubConfig}
+              moduleKey="loading"
+              customFields={customFields}
+              standardValues={data as unknown as Record<string, unknown>}
+              onCustomFieldChange={onCustomFieldChange}
+              onStandardFieldChange={(key, val) =>
+                onChange?.({ [key]: val } as Partial<PhysicalLrSheetData>)
+              }
+              onBatchValuesChange={onBatchValuesChange}
+              onValidationStateChange={onValidationStateChange}
+              renderField={() => null}
+            />
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {customPrintFields.map((cf) => (
                 <div key={cf.key} className="grid grid-cols-12 items-center gap-2">
                   <span className="col-span-5 text-[10.5px] font-medium uppercase tracking-wider text-slate-500">
                     {cf.label}:
                   </span>
                   <span className="col-span-7 text-[13px] font-semibold text-slate-950">
-                    {customFields[cf.key] ? String(customFields[cf.key]) : '-'}
+                    {formatCustomFieldCellValue(
+                      customFields[cf.key],
+                      cf.fieldType,
+                      customFields[`${cf.key}__label`]
+                    )}
                   </span>
                 </div>
               ))}
+            </div>
+          )}
         </div>
       )}
 

@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import { User, onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { auth, googleAuthProvider } from '../lib/firebase';
 import { apiRequest, setApiCompanyId } from '../lib/api';
+import { hydrateCompanyBrandingCache, CompanyBrandingAssets } from '../lib/branding';
 import { PermissionKey, RoleKey } from '../shared/erp-types';
 
 export interface CompanyRecord {
@@ -24,12 +25,18 @@ export interface CompanyRecord {
   purchasePrefix: string;
   purchaseNextNumber: number;
   defaultGstRate: string | number;
+  marketTdsRate?: string | number;
+  driverBhathaRate?: string | number;
+  billingCycleDays?: number[] | null;
+  remainingSalaryAdjustmentMode?: string | null;
+  businessRules?: Record<string, unknown> | null;
   fastagCorporateId: string | null;
   fastagWalletThreshold: string | number;
   financialYear: string;
   subscriptionPlan: string;
   operatingModel: string;
   status: string;
+  brandingAssets?: CompanyBrandingAssets | Record<string, unknown> | null;
 }
 
 export interface WorkflowStep {
@@ -90,6 +97,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         companyIdOverride,
       });
       setApiCompanyId(data.activeCompany.id);
+      hydrateCompanyBrandingCache(data.activeCompany.id, data.activeCompany.brandingAssets);
+      for (const m of data.companies || []) {
+        if (m.company?.id) {
+          hydrateCompanyBrandingCache(m.company.id, m.company.brandingAssets);
+        }
+      }
       setErp(data);
     } catch (err: any) {
       setAuthError(err?.message || 'Unable to load ERP workspace.');

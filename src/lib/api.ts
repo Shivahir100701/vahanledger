@@ -39,11 +39,23 @@ export async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(path, {
-    method: options.method || 'GET',
+  const method = options.method || 'GET';
+  let response = await fetch(path, {
+    method,
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
+
+  if (
+    method === 'GET' &&
+    (response.status === 502 || response.status === 503 || response.status === 504)
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    response = await fetch(path, {
+      method,
+      headers,
+    });
+  }
 
   const text = await response.text();
   let parsed: any = null;
@@ -58,6 +70,68 @@ export async function apiRequest<T>(
   }
 
   return parsed as T;
+}
+
+export async function apiDownloadBlob(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: unknown;
+    fallbackFilename: string;
+    companyIdOverride?: number | null;
+  }
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in to access VahanLedger ERP.');
+  }
+  const idToken = await user.getIdToken();
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${idToken}`,
+  };
+  const cid =
+    options.companyIdOverride !== undefined
+      ? options.companyIdOverride
+      : activeCompanyIdMemory;
+  if (cid !== null) {
+    headers['X-Company-Id'] = String(cid);
+  }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const response = await fetch(path, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    let message = `Download failed (${response.status})`;
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed?.error) message = parsed.error;
+    } catch {
+      if (errText) message = errText;
+    }
+    throw new Error(message);
+  }
+
+  const blob = await response.blob();
+  const disposition = response.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="?([^"]+)"?/i);
+  const filename = match?.[1] || options.fallbackFilename;
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  return filename;
 }
 
 export function formatINR(value: number | string | null | undefined): string {
@@ -140,22 +214,67 @@ function triggerCsvDownload(filename: string, csvContent: string) {
   URL.revokeObjectURL(url);
 }
 
-export function formatCustomFieldCellValue(val: unknown): string {
+export function formatCustomFieldCellValue(
+  val: unknown,
+  fieldType?: string,
+  labelFallback?: unknown
+): string {
+  if (labelFallback !== null && labelFallback !== undefined && String(labelFallback).trim() !== '') {
+    return String(labelFallback);
+  }
   if (val === null || val === undefined || val === '') return '-';
   if (typeof val === 'boolean') return val ? 'Yes' : 'No';
   if (Array.isArray(val)) return val.length ? val.join(', ') : '-';
-  if (typeof val === 'object') return JSON.stringify(val);
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    if (typeof obj.fileName === 'string' && obj.fileName.trim()) {
+      return obj.fileName;
+    }
+    if (obj.docId !== undefined && obj.docId !== null) {
+      return `Document #${obj.docId}`;
+    }
+    return JSON.stringify(val);
+  }
+  if (fieldType === 'currency') {
+    const n = Number(val);
+    if (Number.isFinite(n)) return formatINRDecimals(n);
+  }
+  if (fieldType === 'percentage') {
+    const n = Number(val);
+    if (Number.isFinite(n)) return `${n}%`;
+  }
+  if (fieldType === 'checkbox') {
+    return val === true || val === 'true' || val === '1' || val === 1 ? 'Yes' : 'No';
+  }
   return String(val);
 }
 
 export function getCustomFieldCsvValue(
   customFields: Record<string, unknown> | null | undefined,
-  key: string
+  key: string,
+  fieldType?: string
 ): unknown {
+  const labelVal = customFields?.[`${key}__label`];
+  if (labelVal !== null && labelVal !== undefined && String(labelVal).trim() !== '') {
+    return String(labelVal);
+  }
   const val = customFields?.[key];
   if (val === null || val === undefined) return '';
   if (typeof val === 'boolean') return val ? 'Yes' : 'No';
   if (Array.isArray(val)) return val.join(', ');
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    if (typeof obj.fileName === 'string' && obj.fileName.trim()) {
+      return obj.fileName;
+    }
+    if (obj.docId !== undefined && obj.docId !== null) {
+      return `Document #${obj.docId}`;
+    }
+    return JSON.stringify(val);
+  }
+  if (fieldType === 'checkbox') {
+    return val === true || val === 'true' || val === '1' || val === 1 ? 'Yes' : 'No';
+  }
   return val;
 }
 
@@ -163,7 +282,7 @@ export function exportStructuredCsv<T extends object>(
   filename: string,
   rows: T[],
   columns: CsvColumnDef<T>[],
-  customFieldColumns?: Array<{ key: string; label: string }>
+  customFieldColumns?: Array<{ key: string; label: string; fieldType?: string }>
 ) {
   if (!rows.length || !columns.length) return;
   const existingKeys = new Set(columns.map((c) => c.key).filter(Boolean) as string[]);
@@ -174,7 +293,7 @@ export function exportStructuredCsv<T extends object>(
       label: cf.label,
       value: (row: T) => {
         const cfObj = (row as { customFields?: Record<string, unknown> | null }).customFields;
-        return getCustomFieldCsvValue(cfObj, cf.key);
+        return getCustomFieldCsvValue(cfObj, cf.key, cf.fieldType);
       },
     }));
 

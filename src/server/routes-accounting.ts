@@ -19,35 +19,41 @@ import {
 } from '../db/schema.ts';
 import { logAudit } from '../db/erp-repo.ts';
 import { AuthRequest, requirePermission } from '../middleware/auth.ts';
+import { validateBuiltinCustomFields } from './builtin-custom-validator.ts';
+import { isWorkflowGateEnabled } from './accounting-engine.ts';
 
 export const accountingRouter = Router();
 
-const DEFAULT_CHART_OF_ACCOUNTS = [
-  { code: '1001', accountName: 'Office Petty Cash', accountGroup: 'Asset', subType: 'Cash', openingBalance: '125000.00', openingSide: 'Dr', isSystem: true },
-  { code: '1002', accountName: 'HDFC Bank Current A/c', accountGroup: 'Asset', subType: 'Bank', openingBalance: '1450000.00', openingSide: 'Dr', isSystem: true },
-  { code: '1003', accountName: 'HDFC Corporate FASTag Wallet', accountGroup: 'Asset', subType: 'Bank', openingBalance: '85000.00', openingSide: 'Dr', isSystem: true },
-  { code: '1101', accountName: 'Trade Receivables (Customers)', accountGroup: 'Asset', subType: 'Receivable', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '1201', accountName: 'Input CGST Credit (ITC)', accountGroup: 'Asset', subType: 'Tax', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '1202', accountName: 'Input SGST Credit (ITC)', accountGroup: 'Asset', subType: 'Tax', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '1203', accountName: 'Input IGST Credit (ITC)', accountGroup: 'Asset', subType: 'Tax', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '1204', accountName: 'TDS Receivable (194C)', accountGroup: 'Asset', subType: 'Tax', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '2001', accountName: 'Freight & Fleet Creditors', accountGroup: 'Liability', subType: 'Payable', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
-  { code: '2002', accountName: 'Vendor Payable (Suppliers & Pumps)', accountGroup: 'Liability', subType: 'Payable', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
-  { code: '2101', accountName: 'Output GST Liability', accountGroup: 'Liability', subType: 'Tax', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
-  { code: '2102', accountName: 'TDS Payable (194C / 194J)', accountGroup: 'Liability', subType: 'Tax', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
-  { code: '3001', accountName: 'Owner Capital & Retained Equity', accountGroup: 'Equity', subType: 'Capital', openingBalance: '1660000.00', openingSide: 'Cr', isSystem: true },
-  { code: '4001', accountName: 'Freight Revenue Income', accountGroup: 'Income', subType: 'DirectIncome', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
-  { code: '4002', accountName: 'Detention & Misc Transport Income', accountGroup: 'Income', subType: 'DirectIncome', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
-  { code: '5001', accountName: 'Diesel & Fuel Expenses', accountGroup: 'Expense', subType: 'DirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '5002', accountName: 'Driver Salary & Trip Bata', accountGroup: 'Expense', subType: 'DirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '5003', accountName: 'Vehicle Repairs & Maintenance', accountGroup: 'Expense', subType: 'DirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '5004', accountName: 'Toll & FASTag Expenses', accountGroup: 'Expense', subType: 'DirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '5005', accountName: 'Insurance, Permit & RTO Compliance', accountGroup: 'Expense', subType: 'IndirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '5006', accountName: 'Office & Administrative Expenses', accountGroup: 'Expense', subType: 'IndirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
-  { code: '5007', accountName: 'Tyres, Spares & Workshop Purchases', accountGroup: 'Expense', subType: 'DirectExpense', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+export const DEFAULT_CHART_OF_ACCOUNTS = [
+  { code: '1001', accountName: 'Office Petty Cash', accountGroup: 'Asset', subType: 'Cash', expenseClassification: 'none', openingBalance: '125000.00', openingSide: 'Dr', isSystem: true },
+  { code: '1002', accountName: 'HDFC Bank Current A/c', accountGroup: 'Asset', subType: 'Bank', expenseClassification: 'none', openingBalance: '1450000.00', openingSide: 'Dr', isSystem: true },
+  { code: '1003', accountName: 'HDFC Corporate FASTag Wallet', accountGroup: 'Asset', subType: 'Bank', expenseClassification: 'none', openingBalance: '85000.00', openingSide: 'Dr', isSystem: true },
+  { code: '1101', accountName: 'Trade Receivables (Customers)', accountGroup: 'Asset', subType: 'Receivable', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '1201', accountName: 'Input CGST Credit (ITC)', accountGroup: 'Asset', subType: 'Tax', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '1202', accountName: 'Input SGST Credit (ITC)', accountGroup: 'Asset', subType: 'Tax', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '1203', accountName: 'Input IGST Credit (ITC)', accountGroup: 'Asset', subType: 'Tax', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '1204', accountName: 'TDS Receivable (194C)', accountGroup: 'Asset', subType: 'Tax', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '2001', accountName: 'Freight & Fleet Creditors', accountGroup: 'Liability', subType: 'Payable', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
+  { code: '2002', accountName: 'Vendor Payable (Suppliers & Pumps)', accountGroup: 'Liability', subType: 'Payable', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
+  { code: '2101', accountName: 'Output GST Liability', accountGroup: 'Liability', subType: 'Tax', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
+  { code: '2102', accountName: 'TDS Payable (194C / 194J)', accountGroup: 'Liability', subType: 'Tax', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
+  { code: '3001', accountName: 'Owner Capital & Retained Equity', accountGroup: 'Equity', subType: 'Capital', expenseClassification: 'none', openingBalance: '1660000.00', openingSide: 'Cr', isSystem: true },
+  { code: '4001', accountName: 'Freight Revenue Income', accountGroup: 'Income', subType: 'DirectIncome', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
+  { code: '4002', accountName: 'Detention & Misc Transport Income', accountGroup: 'Income', subType: 'DirectIncome', expenseClassification: 'none', openingBalance: '0.00', openingSide: 'Cr', isSystem: true },
+  { code: '5001', accountName: 'Diesel & Fuel Expenses', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5002', accountName: 'Driver Salary & Trip Bata', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5003', accountName: 'Vehicle Repairs & Maintenance', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5004', accountName: 'Toll & FASTag Expenses', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5005', accountName: 'Insurance, Permit & RTO Compliance', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5006', accountName: 'Office & Administrative Expenses', accountGroup: 'Expense', subType: 'IndirectExpense', expenseClassification: 'indirect_overhead', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5007', accountName: 'Tyres, Spares & Workshop Purchases', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
+  { code: '5008', accountName: 'Vehicle Loan / EMI Expense', accountGroup: 'Expense', subType: 'DirectExpense', expenseClassification: 'direct_operating', openingBalance: '0.00', openingSide: 'Dr', isSystem: true },
 ];
 
-export async function ensureDefaultChartOfAccounts(companyId: number) {
+export async function ensureDefaultChartOfAccounts(
+  companyId: number,
+  options?: { zeroBalances?: boolean }
+) {
   const existing = await db
     .select({ id: accounts.id })
     .from(accounts)
@@ -65,7 +71,8 @@ export async function ensureDefaultChartOfAccounts(companyId: number) {
         accountName: a.accountName,
         accountGroup: a.accountGroup,
         subType: a.subType,
-        openingBalance: a.openingBalance,
+        expenseClassification: a.expenseClassification,
+        openingBalance: options?.zeroBalances ? '0.00' : a.openingBalance,
         openingSide: a.openingSide,
         isSystem: a.isSystem,
       }))
@@ -104,6 +111,7 @@ function computeStatements(
       accountName: a.accountName,
       accountGroup: a.accountGroup,
       subType: a.subType,
+      expenseClassification: a.expenseClassification || 'none',
       closingDebit: netSigned > 0 ? netSigned : 0,
       closingCredit: netSigned < 0 ? Math.abs(netSigned) : 0,
       netSigned,
@@ -120,10 +128,27 @@ function computeStatements(
     .map((r) => ({ id: r.id, code: r.code, accountName: r.accountName, amount: round2(-r.netSigned) }));
   const expenses = trialBalance
     .filter((r) => r.accountGroup === 'Expense')
-    .map((r) => ({ id: r.id, code: r.code, accountName: r.accountName, amount: round2(r.netSigned) }));
+    .map((r) => ({
+      id: r.id,
+      code: r.code,
+      accountName: r.accountName,
+      expenseClassification:
+        r.expenseClassification === 'direct_operating' || r.expenseClassification === 'indirect_overhead'
+          ? r.expenseClassification
+          : r.subType === 'DirectExpense'
+          ? 'direct_operating'
+          : 'indirect_overhead',
+      amount: round2(r.netSigned),
+    }));
+
+  const directOperatingExpenses = expenses.filter((e) => e.expenseClassification === 'direct_operating');
+  const indirectOverheadExpenses = expenses.filter((e) => e.expenseClassification !== 'direct_operating');
+  const totalDirectExpense = round2(directOperatingExpenses.reduce((s, e) => s + e.amount, 0));
+  const totalIndirectExpense = round2(indirectOverheadExpenses.reduce((s, e) => s + e.amount, 0));
 
   const totalIncome = round2(incomes.reduce((s, i) => s + i.amount, 0));
   const totalExpense = round2(expenses.reduce((s, e) => s + e.amount, 0));
+  const grossOperatingProfit = round2(totalIncome - totalDirectExpense);
   const netProfit = round2(totalIncome - totalExpense);
 
   const assets = trialBalance
@@ -149,6 +174,11 @@ function computeStatements(
     profitAndLoss: {
       incomes,
       expenses,
+      directOperatingExpenses,
+      indirectOverheadExpenses,
+      totalDirectExpense,
+      totalIndirectExpense,
+      grossOperatingProfit,
       totalIncome,
       totalExpense,
       netProfit,
@@ -296,11 +326,31 @@ accountingRouter.post('/accounts', requirePermission('finance.write'), async (re
       accountName: z.string().trim().min(2).max(140),
       accountGroup: z.enum(['Asset', 'Liability', 'Equity', 'Income', 'Expense']),
       subType: z.string().trim().min(2).max(40).default('General'),
+      expenseClassification: z
+        .enum(['none', 'direct_operating', 'indirect_overhead'])
+        .optional(),
       openingBalance: z.coerce.number().min(0).default(0),
       openingSide: z.enum(['Dr', 'Cr']).default('Dr'),
       customFields: z.record(z.string(), z.unknown()).optional(),
     });
     const data = schema.parse(req.body);
+    const cfCheck = await validateBuiltinCustomFields({
+      companyId: req.companyId!,
+      moduleKey: 'chart_of_accounts',
+      mode: 'entry',
+      rawCustomFields: data.customFields,
+      standardValues: { ...data },
+    });
+    if (!cfCheck.valid) return res.status(cfCheck.statusCode).json({ error: cfCheck.error });
+
+    const resolvedClass =
+      data.accountGroup === 'Expense'
+        ? data.expenseClassification && data.expenseClassification !== 'none'
+          ? data.expenseClassification
+          : data.subType === 'DirectExpense'
+          ? 'direct_operating'
+          : 'indirect_overhead'
+        : 'none';
 
     const [created] = await db
       .insert(accounts)
@@ -310,10 +360,11 @@ accountingRouter.post('/accounts', requirePermission('finance.write'), async (re
         accountName: data.accountName,
         accountGroup: data.accountGroup,
         subType: data.subType,
+        expenseClassification: resolvedClass,
         openingBalance: round2(data.openingBalance).toFixed(2),
         openingSide: data.openingSide,
         isSystem: false,
-        customFields: data.customFields ?? {},
+        customFields: cfCheck.customFields,
       })
       .returning();
 
@@ -324,7 +375,7 @@ accountingRouter.post('/accounts', requirePermission('finance.write'), async (re
       action: 'CREATE',
       entityType: 'account',
       entityId: created.id,
-      summary: `Created ledger account ${created.code} — ${created.accountName} (${created.accountGroup})`,
+      summary: `Created ledger account ${created.code} — ${created.accountName} (${created.accountGroup}${created.accountGroup === 'Expense' ? `, ${created.expenseClassification}` : ''})`,
     });
 
     res.status(201).json(created);
@@ -349,6 +400,9 @@ accountingRouter.put('/accounts/:id', requirePermission('finance.write'), async 
       accountName: z.string().trim().min(2).max(140),
       accountGroup: z.enum(['Asset', 'Liability', 'Equity', 'Income', 'Expense']),
       subType: z.string().trim().min(2).max(40).default('General'),
+      expenseClassification: z
+        .enum(['none', 'direct_operating', 'indirect_overhead'])
+        .optional(),
       openingBalance: z.coerce.number().min(0).default(0),
       openingSide: z.enum(['Dr', 'Cr']).default('Dr'),
       customFields: z.record(z.string(), z.unknown()).optional(),
@@ -362,19 +416,39 @@ accountingRouter.put('/accounts/:id', requirePermission('finance.write'), async 
       .limit(1);
     if (!existing) return res.status(404).json({ error: 'Ledger account not found' });
 
+    const cfCheck =
+      data.customFields !== undefined
+        ? await validateBuiltinCustomFields({
+            companyId: req.companyId!,
+            moduleKey: 'chart_of_accounts',
+            mode: 'edit',
+            rawCustomFields: data.customFields,
+            existingCustomFields: existing.customFields,
+            excludeRecordId: id,
+            standardValues: { ...data, code: data.code || existing.code },
+          })
+        : null;
+    if (cfCheck && !cfCheck.valid) {
+      return res.status(cfCheck.statusCode).json({ error: cfCheck.error });
+    }
+
+    const finalGroup = existing.isSystem ? existing.accountGroup : data.accountGroup;
+    const resolvedClass =
+      finalGroup === 'Expense'
+        ? data.expenseClassification || existing.expenseClassification || 'indirect_overhead'
+        : 'none';
+
     const [updated] = await db
       .update(accounts)
       .set({
         code: !existing.isSystem && data.code ? data.code.toUpperCase() : existing.code,
         accountName: data.accountName,
-        accountGroup: existing.isSystem ? existing.accountGroup : data.accountGroup,
+        accountGroup: finalGroup,
         subType: data.subType,
+        expenseClassification: resolvedClass,
         openingBalance: round2(data.openingBalance).toFixed(2),
         openingSide: data.openingSide,
-        customFields:
-          data.customFields !== undefined
-            ? { ...(existing.customFields || {}), ...data.customFields }
-            : existing.customFields,
+        customFields: cfCheck ? cfCheck.customFields : existing.customFields,
       })
       .where(and(eq(accounts.id, id), eq(accounts.companyId, req.companyId!)))
       .returning();
@@ -399,6 +473,62 @@ accountingRouter.put('/accounts/:id', requirePermission('finance.write'), async 
     }
     console.error('[API /accounting/accounts PUT] Error:', error);
     res.status(500).json({ error: 'Failed to update ledger account' });
+  }
+});
+
+accountingRouter.patch('/accounts/:id/classification', requirePermission('finance.write'), async (req: AuthRequest, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid account ID' });
+    const parsed = z
+      .object({
+        expenseClassification: z.enum(['direct_operating', 'indirect_overhead', 'none']),
+      })
+      .parse(req.body);
+
+    const [existing] = await db
+      .select()
+      .from(accounts)
+      .where(and(eq(accounts.id, id), eq(accounts.companyId, req.companyId!)))
+      .limit(1);
+    if (!existing) return res.status(404).json({ error: 'Ledger account not found' });
+    if (existing.accountGroup !== 'Expense' && parsed.expenseClassification !== 'none') {
+      return res.status(400).json({ error: 'Direct/Indirect classification only applies to Expense accounts.' });
+    }
+
+    const nextSubType =
+      existing.accountGroup === 'Expense'
+        ? parsed.expenseClassification === 'direct_operating'
+          ? 'DirectExpense'
+          : 'IndirectExpense'
+        : existing.subType;
+
+    const [updated] = await db
+      .update(accounts)
+      .set({
+        expenseClassification: parsed.expenseClassification,
+        subType: nextSubType,
+      })
+      .where(and(eq(accounts.id, id), eq(accounts.companyId, req.companyId!)))
+      .returning();
+
+    await logAudit({
+      companyId: req.companyId!,
+      userId: req.dbUser!.id,
+      userEmail: req.dbUser!.email,
+      action: 'UPDATE',
+      entityType: 'account_classification',
+      entityId: updated.id,
+      summary: `Tagged ledger ${updated.code} (${updated.accountName}) as ${updated.expenseClassification}`,
+    });
+
+    res.json(updated);
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return res.status(400).json({ error: error.issues[0]?.message || 'Invalid classification' });
+    }
+    console.error('[API /accounting/accounts/:id/classification PATCH] Error:', error);
+    res.status(500).json({ error: 'Failed to update expense classification' });
   }
 });
 
@@ -435,6 +565,14 @@ accountingRouter.post('/purchase-bills', requirePermission('finance.write'), asy
     const cid = req.companyId!;
     await ensureDefaultChartOfAccounts(cid);
     const data = purchaseBillSchema.parse(req.body);
+    const cfCheck = await validateBuiltinCustomFields({
+      companyId: cid,
+      moduleKey: 'purchase_bill',
+      mode: 'entry',
+      rawCustomFields: data.customFields,
+      standardValues: { ...data },
+    });
+    if (!cfCheck.valid) return res.status(cfCheck.statusCode).json({ error: cfCheck.error });
 
     // Verify all foreign keys belong strictly to active companyId
     const [supplierRow] = await db
@@ -641,7 +779,7 @@ accountingRouter.post('/purchase-bills', requirePermission('finance.write'), asy
           paymentStatus: 'Pending',
           attachmentDocId: data.attachmentDocId ?? null,
           remarks: data.remarks || null,
-          customFields: data.customFields ?? {},
+          customFields: cfCheck.customFields,
           createdBy: req.dbUser!.id,
         })
         .returning();
@@ -706,6 +844,22 @@ accountingRouter.put('/purchase-bills/:id', requirePermission('finance.write'), 
       .where(and(eq(purchaseBills.id, id), eq(purchaseBills.companyId, cid)))
       .limit(1);
     if (!existing) return res.status(404).json({ error: 'Purchase bill not found' });
+
+    const cfCheck =
+      data.customFields !== undefined
+        ? await validateBuiltinCustomFields({
+            companyId: cid,
+            moduleKey: 'purchase_bill',
+            mode: 'edit',
+            rawCustomFields: data.customFields,
+            existingCustomFields: existing.customFields,
+            excludeRecordId: id,
+            standardValues: { ...data },
+          })
+        : null;
+    if (cfCheck && !cfCheck.valid) {
+      return res.status(cfCheck.statusCode).json({ error: cfCheck.error });
+    }
 
     const [supplierRow] = await db
       .select()
@@ -853,10 +1007,7 @@ accountingRouter.put('/purchase-bills/:id', requirePermission('finance.write'), 
           paymentStatus,
           attachmentDocId: data.attachmentDocId ?? existing.attachmentDocId,
           remarks: data.remarks || null,
-          customFields:
-            data.customFields !== undefined
-              ? { ...(existing.customFields || {}), ...data.customFields }
-              : existing.customFields,
+          customFields: cfCheck ? cfCheck.customFields : existing.customFields,
         })
         .where(and(eq(purchaseBills.id, id), eq(purchaseBills.companyId, cid)));
 
@@ -936,6 +1087,16 @@ accountingRouter.post('/vouchers', requirePermission('finance.write'), async (re
   try {
     const cid = req.companyId!;
     const data = voucherSchema.parse(req.body);
+    const totalDrPreview = round2(data.lines.reduce((s, l) => s + l.debit, 0));
+    const totalCrPreview = round2(data.lines.reduce((s, l) => s + l.credit, 0));
+    const cfCheck = await validateBuiltinCustomFields({
+      companyId: cid,
+      moduleKey: 'voucher_entry',
+      mode: 'entry',
+      rawCustomFields: data.customFields,
+      standardValues: { ...data, totalDebit: totalDrPreview, totalCredit: totalCrPreview },
+    });
+    if (!cfCheck.valid) return res.status(cfCheck.statusCode).json({ error: cfCheck.error });
 
     const totalDr = round2(data.lines.reduce((s, l) => s + l.debit, 0));
     const totalCr = round2(data.lines.reduce((s, l) => s + l.credit, 0));
@@ -999,7 +1160,7 @@ accountingRouter.post('/vouchers', requirePermission('finance.write'), async (re
           narration: data.narration,
           totalDebit: totalDr.toFixed(2),
           totalCredit: totalCr.toFixed(2),
-          customFields: data.customFields ?? {},
+          customFields: cfCheck.customFields,
           createdBy: req.dbUser!.id,
         })
         .returning();
@@ -1099,6 +1260,30 @@ accountingRouter.put('/vouchers/:id', requirePermission('finance.write'), async 
         error: 'This voucher is bank-reconciled. Unreconcile it in Bank Reconciliation before editing.',
       });
     }
+    const immutableGate = await isWorkflowGateEnabled(cid, 'immutable_posted_vouchers');
+    if (immutableGate) {
+      return res.status(409).json({
+        error: `Workflow gate active: Posted voucher ${existing.voucherNumber} is immutable. Use "Reverse Voucher" to post a contra/reversal journal entry instead.`,
+      });
+    }
+
+    const totalDrPreview = round2(data.lines.reduce((s, l) => s + l.debit, 0));
+    const totalCrPreview = round2(data.lines.reduce((s, l) => s + l.credit, 0));
+    const cfCheck =
+      data.customFields !== undefined
+        ? await validateBuiltinCustomFields({
+            companyId: cid,
+            moduleKey: 'voucher_entry',
+            mode: 'edit',
+            rawCustomFields: data.customFields,
+            existingCustomFields: existing.customFields,
+            excludeRecordId: id,
+            standardValues: { ...data, totalDebit: totalDrPreview, totalCredit: totalCrPreview },
+          })
+        : null;
+    if (cfCheck && !cfCheck.valid) {
+      return res.status(cfCheck.statusCode).json({ error: cfCheck.error });
+    }
 
     const totalDr = round2(data.lines.reduce((s, l) => s + l.debit, 0));
     const totalCr = round2(data.lines.reduce((s, l) => s + l.credit, 0));
@@ -1130,10 +1315,7 @@ accountingRouter.put('/vouchers/:id', requirePermission('finance.write'), async 
           narration: data.narration,
           totalDebit: totalDr.toFixed(2),
           totalCredit: totalCr.toFixed(2),
-          customFields:
-            data.customFields !== undefined
-              ? { ...(existing.customFields || {}), ...data.customFields }
-              : existing.customFields,
+          customFields: cfCheck ? cfCheck.customFields : existing.customFields,
         })
         .where(and(eq(vouchers.id, id), eq(vouchers.companyId, cid)))
         .returning();
@@ -1301,5 +1483,194 @@ accountingRouter.get('/documents/:id', requirePermission('finance.view'), async 
     });
   } catch (error) {
     res.status(500).json({ error: 'Failed to retrieve document' });
+  }
+});
+
+// ==================== VOUCHER REVERSAL (FOR IMMUTABLE POSTED VOUCHERS) ====================
+accountingRouter.post('/vouchers/:id/reverse', requirePermission('finance.write'), async (req: AuthRequest, res) => {
+  try {
+    const cid = req.companyId!;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid voucher ID' });
+
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
+    const reversalDate =
+      typeof req.body?.reversalDate === 'string' && req.body.reversalDate.length >= 8
+        ? req.body.reversalDate.slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+
+    const [orig] = await db
+      .select()
+      .from(vouchers)
+      .where(and(eq(vouchers.id, id), eq(vouchers.companyId, cid)))
+      .limit(1);
+    if (!orig) return res.status(404).json({ error: 'Voucher not found' });
+
+    const origLines = await db
+      .select()
+      .from(voucherLines)
+      .where(and(eq(voucherLines.voucherId, id), eq(voucherLines.companyId, cid)));
+    if (origLines.length < 2) {
+      return res.status(400).json({ error: 'Original voucher has insufficient lines to reverse.' });
+    }
+
+    const revNumber = `REV-${orig.voucherNumber}-${Date.now().toString().slice(-4)}`;
+    const reversed = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(vouchers)
+        .values({
+          companyId: cid,
+          voucherNumber: revNumber,
+          voucherType: 'Journal',
+          voucherDate: reversalDate,
+          supplierId: orig.supplierId,
+          customerId: orig.customerId,
+          referenceNo: orig.voucherNumber,
+          narration: `Reversal of ${orig.voucherNumber}${reason ? `: ${reason}` : ''}`,
+          totalDebit: orig.totalCredit,
+          totalCredit: orig.totalDebit,
+          createdBy: req.dbUser!.id,
+        })
+        .returning();
+
+      await tx.insert(voucherLines).values(
+        origLines.map((l) => ({
+          companyId: cid,
+          voucherId: created.id,
+          accountId: l.accountId,
+          debit: l.credit,
+          credit: l.debit,
+          lineNote: `Reversal of ${orig.voucherNumber}: ${l.lineNote || orig.narration}`,
+        }))
+      );
+      return created;
+    });
+
+    await logAudit({
+      companyId: cid,
+      userId: req.dbUser!.id,
+      userEmail: req.dbUser!.email,
+      action: 'CREATE',
+      entityType: 'voucher_reversal',
+      entityId: reversed.id,
+      summary: `Posted reversal voucher ${reversed.voucherNumber} for ${orig.voucherNumber} (₹${reversed.totalDebit})`,
+    });
+
+    res.status(201).json(reversed);
+  } catch (error) {
+    console.error('[API /accounting/vouchers/:id/reverse] Error:', error);
+    res.status(500).json({ error: 'Failed to reverse voucher' });
+  }
+});
+
+// ==================== UNTRUNCATED TALLYPRIME XML EXPORT (>200 / UNLIMITED VOUCHERS) ====================
+function escapeXml(value: string | null | undefined): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function buildTallyPrimeXml(params: {
+  companyName: string;
+  vouchersList: Array<{
+    id: number;
+    voucherNumber: string;
+    voucherType: string;
+    voucherDate: string;
+    narration: string;
+    referenceNo: string | null;
+  }>;
+  linesByVoucherId: Map<
+    number,
+    Array<{ accountName: string; debit: number; credit: number }>
+  >;
+}): string {
+  const chunks: string[] = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<ENVELOPE>',
+    '  <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>',
+    '  <BODY>',
+    '    <IMPORTDATA>',
+    '      <REQUESTDESC>',
+    '        <REPORTNAME>Vouchers</REPORTNAME>',
+    `        <STATICVARIABLES><SVCURRENTCOMPANY>${escapeXml(params.companyName)}</SVCURRENTCOMPANY></STATICVARIABLES>`,
+    '      </REQUESTDESC>',
+    '      <REQUESTDATA>',
+  ];
+
+  for (const v of params.vouchersList) {
+    const lines = params.linesByVoucherId.get(v.id) || [];
+    const dateStr = (v.voucherDate || '').replace(/-/g, '').slice(0, 8);
+    const vchType = escapeXml(v.voucherType || 'Journal');
+    const vchNo = escapeXml(v.voucherNumber);
+    const narration = escapeXml(v.narration);
+    const refXml = v.referenceNo ? `<REFERENCE>${escapeXml(v.referenceNo)}</REFERENCE>` : '';
+
+    const entries = lines
+      .map((l) => {
+        const isDr = l.debit > 0;
+        const amt = isDr ? -Math.abs(l.debit) : Math.abs(l.credit);
+        return `<ALLLEDGERENTRIES.LIST><LEDGERNAME>${escapeXml(l.accountName)}</LEDGERNAME><ISDEEMEDPOSITIVE>${isDr ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE><AMOUNT>${amt.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST>`;
+      })
+      .join('');
+
+    chunks.push(
+      `        <TALLYMESSAGE xmlns:UDF="TallyUDF"><VOUCHER VCHTYPE="${vchType}" ACTION="Create"><DATE>${dateStr}</DATE><VOUCHERTYPENAME>${vchType}</VOUCHERTYPENAME><VOUCHERNUMBER>${vchNo}</VOUCHERNUMBER>${refXml}<NARRATION>${narration}</NARRATION>${entries}</VOUCHER></TALLYMESSAGE>`
+    );
+  }
+
+  chunks.push('      </REQUESTDATA>', '    </IMPORTDATA>', '  </BODY>', '</ENVELOPE>');
+  return chunks.join('\n');
+}
+
+accountingRouter.get('/tally-export', requirePermission('finance.view'), async (req: AuthRequest, res) => {
+  try {
+    const cid = req.companyId!;
+    const fromDate = typeof req.query.fromDate === 'string' && req.query.fromDate.length >= 8 ? req.query.fromDate.slice(0, 10) : null;
+    const toDate = typeof req.query.toDate === 'string' && req.query.toDate.length >= 8 ? req.query.toDate.slice(0, 10) : null;
+
+    const [[comp], acctRows, allVouchers, allLines] = await Promise.all([
+      db.select({ name: companies.name, code: companies.code }).from(companies).where(eq(companies.id, cid)).limit(1),
+      db.select({ id: accounts.id, accountName: accounts.accountName }).from(accounts).where(eq(accounts.companyId, cid)),
+      db.select().from(vouchers).where(eq(vouchers.companyId, cid)).orderBy(asc(vouchers.voucherDate), asc(vouchers.id)),
+      db.select().from(voucherLines).where(eq(voucherLines.companyId, cid)).orderBy(asc(voucherLines.id)),
+    ]);
+
+    const filteredVouchers = allVouchers.filter((v) => {
+      if (fromDate && v.voucherDate < fromDate) return false;
+      if (toDate && v.voucherDate > toDate) return false;
+      return true;
+    });
+
+    const acctNameById = new Map(acctRows.map((a) => [a.id, a.accountName]));
+    const linesByVoucherId = new Map<number, Array<{ accountName: string; debit: number; credit: number }>>();
+    for (const l of allLines) {
+      const arr = linesByVoucherId.get(l.voucherId) || [];
+      arr.push({
+        accountName: acctNameById.get(l.accountId) || 'Suspense Account',
+        debit: Number(l.debit || 0),
+        credit: Number(l.credit || 0),
+      });
+      linesByVoucherId.set(l.voucherId, arr);
+    }
+
+    const xml = buildTallyPrimeXml({
+      companyName: comp?.name || 'VahanLedger Transport',
+      vouchersList: filteredVouchers,
+      linesByVoucherId,
+    });
+
+    const today = new Date().toISOString().slice(0, 10);
+    const filename = `tally_vouchers_${(comp?.code || 'ERP').replace(/[^a-zA-Z0-9_-]/g, '')}_${today}.xml`;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('X-Voucher-Count', String(filteredVouchers.length));
+    res.send(xml);
+  } catch (error) {
+    console.error('[API /accounting/tally-export] Error:', error);
+    res.status(500).json({ error: 'Failed to export TallyPrime XML' });
   }
 });

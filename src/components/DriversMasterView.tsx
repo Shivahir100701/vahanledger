@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Calendar, Download, History, Link2, Pencil, Plus, Printer, Search, Trash2, Unlink, X } from 'lucide-react';
+import { Calendar, Download, FileSpreadsheet, History, Link2, Pencil, Plus, Printer, Trash2, Unlink, X } from 'lucide-react';
 import {
+  apiDownloadBlob,
   apiRequest,
   CsvColumnDef,
   daysUntilDate,
@@ -15,12 +16,14 @@ import { ConfirmModal } from './ConfirmModal';
 import { VehicleRow } from './VehiclesMasterView';
 import { AiOcrButton, AiOcrScannerModal, OcrExtractedRecord } from './AiOcrScannerModal';
 import { SearchableSelect } from './SearchableSelect';
+import { SuggestFilterInput } from './SuggestFilterInput';
 import { DynamicFieldsGrid } from './DynamicFieldsGrid';
 import { DynamicPrintDocument } from './DynamicPrintDocument';
 import { downloadDynamicModulePdf } from '../lib/loading-pdf';
 import { getCompanyBranding } from '../lib/branding';
 import { QuickAddMasterModal } from './QuickAddMasterModal';
 import { ListColumnCustomizer } from './ListColumnCustomizer';
+import { DriverSalaryModule } from './DriverSalaryModule';
 
 export interface DriverRow {
   id: number;
@@ -70,7 +73,15 @@ const emptyDriver = {
   status: 'active' as DriverRow['status'],
 };
 
-export function DriversMasterView() {
+export function DriversMasterView({
+  targetId,
+  targetIdentifier,
+  onTargetHandled,
+}: {
+  targetId?: number;
+  targetIdentifier?: string;
+  onTargetHandled?: () => void;
+} = {}) {
   const { erp, hasPermission } = useAuth();
   const { getModuleConfig, getListColumns } = useFormConfig();
   const driverTemplate = getModuleConfig('driver_master');
@@ -84,6 +95,7 @@ export function DriversMasterView() {
   );
   const today = new Date().toISOString().slice(0, 10);
 
+  const [subTab, setSubTab] = useState<'directory' | 'vehicle_rates' | 'settlements'>('directory');
   const [rows, setRows] = useState<DriverRow[]>([]);
   const [vehicles, setVehicles] = useState<VehicleRow[]>([]);
   const [assignments, setAssignments] = useState<DriverVehicleAssignmentRow[]>([]);
@@ -100,6 +112,7 @@ export function DriversMasterView() {
   const [printTarget, setPrintTarget] = useState<DriverRow | null>(null);
   const [ocrOpen, setOcrOpen] = useState(false);
   const [ocrBanner, setOcrBanner] = useState<string | null>(null);
+  const [condBlockErrors, setCondBlockErrors] = useState<string[]>([]);
 
   // List-page Assign / Unassign / History modals
   const [assignTarget, setAssignTarget] = useState<DriverRow | null>(null);
@@ -113,6 +126,7 @@ export function DriversMasterView() {
   const [historyTarget, setHistoryTarget] = useState<DriverRow | null>(null);
   const [quickAddVehOpen, setQuickAddVehOpen] = useState(false);
   const [quickAddVehSearch, setQuickAddVehSearch] = useState<string | undefined>(undefined);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -237,15 +251,32 @@ export function DriversMasterView() {
     setEditingId(null);
     setError(null);
     setOcrBanner(null);
+    setCondBlockErrors([]);
     setCustomFields({});
     setForm(emptyDriver);
     setDrawerOpen(true);
   };
 
-  const openEdit = (d: DriverRow) => {
+  const driverSuggestions = useMemo(
+    () =>
+      rows.map((d) => {
+        const activeAssign = activeAssignmentByDriver.get(d.id);
+        const vehReg = activeAssign ? vehicleMap.get(activeAssign.vehicleId) : undefined;
+        return {
+          value: d.fullName,
+          label: `${d.fullName} S/o ${d.fatherName}`,
+          subLabel: [vehReg, d.mobile, d.licenceNumber].filter(Boolean).join(' · '),
+        };
+      }),
+    [rows, activeAssignmentByDriver, vehicleMap]
+  );
+
+  const openEdit = useCallback((d: DriverRow) => {
+    setSubTab('directory');
     setEditingId(d.id);
     setError(null);
     setOcrBanner(null);
+    setCondBlockErrors([]);
     setCustomFields(d.customFields && typeof d.customFields === 'object' ? d.customFields : {});
     setForm({
       fullName: d.fullName,
@@ -263,6 +294,36 @@ export function DriversMasterView() {
       status: d.status,
     });
     setDrawerOpen(true);
+  }, []);
+
+  useEffect(() => {
+    if ((targetId || targetIdentifier) && rows.length > 0) {
+      const match = rows.find(
+        (d) =>
+          (targetId && d.id === targetId) ||
+          (targetIdentifier &&
+            (d.fullName.toLowerCase() === targetIdentifier.toLowerCase() ||
+              d.licenceNumber.toUpperCase() === targetIdentifier.toUpperCase()))
+      );
+      if (match) {
+        openEdit(match);
+        onTargetHandled?.();
+      }
+    }
+  }, [targetId, targetIdentifier, rows, openEdit, onTargetHandled]);
+
+  const handleExportVehicleDriverXlsx = async () => {
+    try {
+      setExportingXlsx(true);
+      setError(null);
+      await apiDownloadBlob('/api/masters/vehicles-drivers/export-xlsx', {
+        fallbackFilename: 'VahanLedger_Vehicle_Driver_Master.xlsx',
+      });
+    } catch (err: any) {
+      setError(err?.message || 'Could not export Vehicle-Driver Excel file');
+    } finally {
+      setExportingXlsx(false);
+    }
   };
 
   const applyOcrDriver = (rec: OcrExtractedRecord) => {
@@ -284,6 +345,10 @@ export function DriversMasterView() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (condBlockErrors.length > 0) {
+      setError(condBlockErrors[0]);
+      return;
+    }
     try {
       setSaving(true);
       setError(null);
@@ -463,77 +528,123 @@ export function DriversMasterView() {
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-slate-900">Driver Master</h1>
-          <p className="text-xs text-slate-500 mt-1">
-            Tracks Driver Name with Father&apos;s Name (S/o) · Assign &amp; Unassign Vehicles with dates in List Page · Auto-fetches driver in LR by date
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">Drivers &amp; Salary Management</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Driver Master (S/o Father&apos;s Name &amp; Vehicle Assignments) · Vehicle Daily Salary Rates · Driver Salary Settlements
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <ListColumnCustomizer moduleKey="driver_master" />
-          <button
-            type="button"
-            onClick={handleExportDriversCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>CSV</span>
-          </button>
-          {hasPermission('masters.write') && (
-            <>
-              <AiOcrButton
-                label="AI OCR DL / ID"
-                onClick={() => {
-                  if (!drawerOpen) {
-                    setEditingId(null);
-                    setForm(emptyDriver);
-                  }
-                  setOcrOpen(true);
-                }}
-              />
-              <button
-                type="button"
-                onClick={openCreate}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Driver</span>
-              </button>
-            </>
-          )}
-        </div>
+        {subTab === 'directory' && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <ListColumnCustomizer moduleKey="driver_master" />
+            <button
+              type="button"
+              onClick={handleExportDriversCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              disabled={exportingXlsx}
+              onClick={handleExportVehicleDriverXlsx}
+              title="Export Vehicle-Driver Master & Assignment Dates to Excel (.xlsx)"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>{exportingXlsx ? 'Exporting...' : 'Vehicle-Driver .xlsx'}</span>
+            </button>
+            {hasPermission('masters.write') && (
+              <>
+                <AiOcrButton
+                  label="AI OCR DL / ID"
+                  onClick={() => {
+                    if (!drawerOpen) {
+                      setEditingId(null);
+                      setForm(emptyDriver);
+                    }
+                    setOcrOpen(true);
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={openCreate}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] text-white hover:bg-[var(--vl-accent-hover)] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Driver</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
-      {error && !drawerOpen && (
-        <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">{error}</div>
-      )}
+      {/* Sub-navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 dark:border-slate-800 pb-2">
+        {(
+          [
+            { key: 'directory', label: `Drivers Directory (${rows.length})` },
+            { key: 'vehicle_rates', label: 'Vehicle Salary Rate Master' },
+            { key: 'settlements', label: 'Driver Settlement & Payout' },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            onClick={() => setSubTab(t.key)}
+            className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer ${
+              subTab === t.key
+                ? 'bg-slate-900 dark:bg-[var(--vl-accent)] text-white'
+                : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
 
-      <div className="bg-white p-3 rounded-lg border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search driver name, father's name, mobile, DL, or vehicle no..."
-            className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-        </div>
-        <div className="flex items-center gap-2">
-          <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 whitespace-nowrap">
-            <Calendar className="w-3.5 h-3.5 text-blue-700" />
+      {subTab !== 'directory' ? (
+        <DriverSalaryModule
+          mode={subTab === 'vehicle_rates' ? 'rates' : 'settlements'}
+          companyId={erp?.activeCompany.id}
+          companyName={erp?.activeCompany.name}
+          drivers={rows}
+          vehicles={vehicles}
+          canWrite={hasPermission('masters.write')}
+          canDelete={hasPermission('masters.delete')}
+          onDriversUpdated={loadData}
+        />
+      ) : (
+        <>
+          {error && !drawerOpen && (
+            <div className="p-3 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300">{error}</div>
+          )}
+
+          <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <SuggestFilterInput
+          value={search}
+          onChange={setSearch}
+          suggestions={driverSuggestions}
+          placeholder="Type 2+ chars to search driver, father's name, mobile, DL, or vehicle no..."
+          className="flex-1 max-w-md"
+        />
+        <div className="flex items-center gap-2 flex-wrap">
+          <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+            <Calendar className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
             <span>Check Vehicle Assigned On Date:</span>
           </label>
           <input
             type="date"
             value={checkDate}
             onChange={(e) => setCheckDate(e.target.value)}
-            className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+            className="px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
           />
           {checkDate !== today && (
             <button
               type="button"
               onClick={() => setCheckDate(today)}
-              className="px-2 py-1.5 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
+              className="px-2 py-1.5 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
             >
               Today
             </button>
@@ -542,7 +653,7 @@ export function DriversMasterView() {
             <button
               type="button"
               onClick={() => setCheckDate('')}
-              className="px-2 py-1.5 text-[11px] font-medium rounded-md border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
+              className="px-2 py-1.5 text-[11px] font-medium rounded-md border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
             >
               Clear
             </button>
@@ -550,11 +661,11 @@ export function DriversMasterView() {
         </div>
       </div>
 
-      <div className="rounded-lg bg-white border border-slate-200 overflow-hidden">
+      <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-600 dark:text-slate-400">
                 {visibleDriverCols.map((col, idx) => (
                   <th
                     key={col.key}
@@ -570,7 +681,7 @@ export function DriversMasterView() {
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
               {loading ? (
                 <tr>
                   <td colSpan={visibleDriverCols.length + 1} className="py-8 text-center text-slate-400">
@@ -579,7 +690,7 @@ export function DriversMasterView() {
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={visibleDriverCols.length + 1} className="py-10 text-center text-slate-500">
+                  <td colSpan={visibleDriverCols.length + 1} className="py-10 text-center text-slate-500 dark:text-slate-400">
                     No drivers registered yet.
                   </td>
                 </tr>
@@ -598,15 +709,15 @@ export function DriversMasterView() {
                       case 'driverFather':
                         return (
                           <td key={colKey} className={`py-2.5 ${pad}`}>
-                            <div className="font-semibold text-slate-900">
-                              {d.fullName} <span className="font-normal text-slate-500">S/o</span> {d.fatherName}
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">
+                              {d.fullName} <span className="font-normal text-slate-500 dark:text-slate-400">S/o</span> {d.fatherName}
                             </div>
-                            <div className="text-slate-500">{d.address || '-'}</div>
+                            <div className="text-slate-500 dark:text-slate-400">{d.address || '-'}</div>
                           </td>
                         );
                       case 'mobile':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-800 whitespace-nowrap`}>
+                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap`}>
                             {d.mobile}
                           </td>
                         );
@@ -617,23 +728,23 @@ export function DriversMasterView() {
                               <div>
                                 {dateAssignment ? (
                                   <>
-                                    <div className="font-mono font-semibold text-slate-900">
+                                    <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                                       {vehicleMap.get(dateAssignment.vehicleId) || `Vehicle #${dateAssignment.vehicleId}`}
                                     </div>
-                                    <div className="font-mono text-[11px] text-blue-700">
+                                    <div className="font-mono text-[11px] text-blue-700 dark:text-blue-400">
                                       {dateAssignment.assignedDate}{' '}
                                       {dateAssignment.unassignedDate ? `to ${dateAssignment.unassignedDate}` : '→ Active'}
                                     </div>
                                   </>
                                 ) : (
-                                  <span className="text-slate-400 italic">
+                                  <span className="text-slate-400 dark:text-slate-500 italic">
                                     {checkDate ? `Unassigned on ${checkDate}` : 'Unassigned'}
                                   </span>
                                 )}
                                 {checkDate &&
                                   currentActive &&
                                   (!dateAssignment || currentActive.vehicleId !== dateAssignment.vehicleId) && (
-                                    <div className="font-mono text-[10px] text-slate-500 mt-0.5">
+                                    <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                                       Live now: {vehicleMap.get(currentActive.vehicleId)} (since {currentActive.assignedDate})
                                     </div>
                                   )}
@@ -644,14 +755,14 @@ export function DriversMasterView() {
                       case 'licenceExpiry':
                         return (
                           <td key={colKey} className={`py-2.5 ${pad}`}>
-                            <div className="font-mono text-slate-900">{d.licenceNumber}</div>
+                            <div className="font-mono text-slate-900 dark:text-slate-100">{d.licenceNumber}</div>
                             <div
                               className={`font-mono text-[11px] ${
                                 dlDays !== null && dlDays < 0
-                                  ? 'text-red-700 font-semibold'
+                                  ? 'text-red-700 dark:text-red-400 font-semibold'
                                   : dlDays !== null && dlDays <= 30
-                                  ? 'text-amber-700 font-semibold'
-                                  : 'text-slate-500'
+                                  ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                                  : 'text-slate-500 dark:text-slate-400'
                               }`}
                             >
                               {d.licenceExpiry ? `Exp ${d.licenceExpiry}` : 'No expiry date'}
@@ -661,21 +772,21 @@ export function DriversMasterView() {
                       case 'salaryAdvance':
                         return (
                           <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums`}>
-                            <div className="text-slate-900">
+                            <div className="text-slate-900 dark:text-slate-100">
                               {formatINR(d.salaryRate)} ({d.salaryType.replace('_', ' ')})
                             </div>
-                            <div className="text-[11px] text-slate-500">Adv: {formatINR(d.advanceBalance)}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">Adv: {formatINR(d.advanceBalance)}</div>
                           </td>
                         );
                       case 'joiningDate':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-700 whitespace-nowrap`}>
+                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap`}>
                             {d.joiningDate || '-'}
                           </td>
                         );
                       case 'status':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} capitalize font-medium text-slate-700`}>
+                          <td key={colKey} className={`py-2.5 ${pad} capitalize font-medium text-slate-700 dark:text-slate-300`}>
                             {d.status.replace('_', ' ')}
                           </td>
                         );
@@ -683,7 +794,7 @@ export function DriversMasterView() {
                         return (
                           <td
                             key={colKey}
-                            className={`py-2.5 ${pad} text-slate-700 ${
+                            className={`py-2.5 ${pad} text-slate-700 dark:text-slate-300 ${
                               col.align === 'right'
                                 ? 'text-right font-mono tabular-nums'
                                 : col.align === 'center'
@@ -691,14 +802,18 @@ export function DriversMasterView() {
                                 : ''
                             }`}
                           >
-                            {formatCustomFieldCellValue(d.customFields?.[colKey])}
+                            {formatCustomFieldCellValue(
+                              d.customFields?.[colKey],
+                              undefined,
+                              d.customFields?.[`${colKey}__label`]
+                            )}
                           </td>
                         );
                     }
                   };
 
                   return (
-                    <tr key={d.id} className="hover:bg-slate-50/80">
+                    <tr key={d.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50">
                       {visibleDriverCols.map((col, idx) => renderDriverCell(col, idx))}
                       <td className="py-2.5 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
@@ -707,7 +822,7 @@ export function DriversMasterView() {
                               type="button"
                               onClick={() => openAssignModal(d)}
                               title="Assign Vehicle with Date"
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/70 cursor-pointer"
                             >
                               <Link2 className="w-3 h-3" />
                               <span>Assign Vehicle</span>
@@ -718,7 +833,7 @@ export function DriversMasterView() {
                               type="button"
                               onClick={() => openUnassignModal(d)}
                               title="Unassign Current Vehicle with Date"
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-950/70 cursor-pointer"
                             >
                               <Unlink className="w-3 h-3" />
                               <span>Unassign Vehicle</span>
@@ -729,7 +844,7 @@ export function DriversMasterView() {
                               type="button"
                               onClick={() => setHistoryTarget(d)}
                               title="View Vehicle Assignment History"
-                              className="p-1.5 text-slate-500 hover:text-indigo-700 cursor-pointer"
+                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-400 cursor-pointer"
                             >
                               <History className="w-3.5 h-3.5" />
                             </button>
@@ -738,7 +853,7 @@ export function DriversMasterView() {
                             type="button"
                             onClick={() => setPrintTarget(d)}
                             title="Print Driver KYC Dossier"
-                            className="p-1.5 text-slate-500 hover:text-indigo-700 cursor-pointer"
+                            className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-400 cursor-pointer"
                           >
                             <Printer className="w-3.5 h-3.5" />
                           </button>
@@ -747,7 +862,7 @@ export function DriversMasterView() {
                               type="button"
                               onClick={() => openEdit(d)}
                               title="Edit Driver"
-                              className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer"
+                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
@@ -757,7 +872,7 @@ export function DriversMasterView() {
                               type="button"
                               onClick={() => setDeleteTarget(d)}
                               title="Delete Driver"
-                              className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer"
+                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -775,33 +890,47 @@ export function DriversMasterView() {
 
       {/* Create / Edit Driver Drawer (NO vehicle assignment during creating time) */}
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40">
-          <div className="w-full max-w-xl bg-white h-full overflow-y-auto border-l border-slate-200 p-6 flex flex-col">
-            <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200">
-              <h2 className="font-display text-lg font-bold text-slate-900">
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 dark:bg-slate-950/75">
+          <div className="w-full max-w-xl bg-white dark:bg-slate-900 h-full overflow-y-auto border-l border-slate-200 dark:border-slate-800 p-6 flex flex-col">
+            <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
                 {editingId ? 'Edit Driver' : 'Register New Driver'}
               </h2>
               <div className="flex items-center gap-2">
                 <AiOcrButton compact label="AI OCR DL" onClick={() => setOcrOpen(true)} />
-                <button type="button" onClick={() => setDrawerOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <button type="button" onClick={() => setDrawerOpen(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer">
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
             {ocrBanner && (
-              <div className="mt-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-800 flex items-center justify-between gap-2">
+              <div className="mt-4 p-3 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900/50 text-xs text-indigo-800 dark:text-indigo-200 flex items-center justify-between gap-2">
                 <span>{ocrBanner}</span>
-                <button type="button" onClick={() => setOcrBanner(null)} className="text-indigo-500 hover:text-indigo-800 cursor-pointer">
+                <button type="button" onClick={() => setOcrBanner(null)} className="text-indigo-500 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-200 cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
-            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>}
-            <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1">
+            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300">{error}</div>}
+            <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1 [&_input:not([type=checkbox])]:dark:bg-slate-950 [&_input:not([type=checkbox])]:dark:border-slate-700 [&_input:not([type=checkbox])]:dark:text-slate-100 [&_select]:dark:bg-slate-950 [&_select]:dark:border-slate-700 [&_select]:dark:text-slate-100 [&_textarea]:dark:bg-slate-950 [&_textarea]:dark:border-slate-700 [&_textarea]:dark:text-slate-100 [&_label]:dark:text-slate-300">
               <DynamicFieldsGrid
                 config={editingId ? driverTemplate.editConfig : driverTemplate.entryConfig}
+                moduleKey="driver_master"
                 customFields={customFields}
+                standardValues={form as unknown as Record<string, unknown>}
                 onCustomFieldChange={(key, val) => setCustomFields((prev) => ({ ...prev, [key]: val }))}
+                onStandardFieldChange={(key, val) =>
+                  setForm((prev) => ({ ...prev, [key]: val }))
+                }
+                onBatchValuesChange={({ standardPatch, customPatch }) => {
+                  if (standardPatch && Object.keys(standardPatch).length > 0) {
+                    setForm((prev) => ({ ...prev, ...standardPatch }));
+                  }
+                  if (customPatch && Object.keys(customPatch).length > 0) {
+                    setCustomFields((prev) => ({ ...prev, ...customPatch }));
+                  }
+                }}
+                onValidationStateChange={({ blockErrors }) => setCondBlockErrors(blockErrors)}
                 renderField={({ field, inputClassName, style }) => {
                   switch (field.key) {
                     case 'fullName':
@@ -953,13 +1082,13 @@ export function DriversMasterView() {
                 }}
               />
               {!editingId && (
-                <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
                   Vehicle assignment is managed from the Driver Master list page using <strong>Assign Vehicle</strong> / <strong>Unassign Vehicle</strong> with dates.
                 </div>
               )}
-              <div className="pt-4 border-t border-slate-200 flex justify-end gap-2">
-                <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">Cancel</button>
-                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+                <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">Cancel</button>
+                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] text-white hover:bg-[var(--vl-accent-hover)] whitespace-nowrap shrink-0 cursor-pointer">
                   {saving ? 'Saving...' : 'Save Driver'}
                 </button>
               </div>
@@ -970,27 +1099,27 @@ export function DriversMasterView() {
 
       {/* Assign Vehicle Modal (from Driver Master List Page) */}
       {assignTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-xl p-6">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 dark:bg-slate-950/75 p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-6">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <div>
-                <h3 className="font-display text-base font-bold text-slate-900">Assign Vehicle to Driver</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">Assign Vehicle to Driver</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   {assignTarget.fullName} S/o {assignTarget.fatherName}
                 </p>
               </div>
-              <button type="button" onClick={() => setAssignTarget(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={() => setAssignTarget(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
             {assignError && (
-              <div className="mt-3 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              <div className="mt-3 p-2.5 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300">
                 {assignError}
               </div>
             )}
             <form onSubmit={handleAssignSubmit} className="mt-4 space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Select Vehicle *</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Select Vehicle *</label>
                 <SearchableSelect
                   required
                   options={vehicleOptions}
@@ -1006,29 +1135,29 @@ export function DriversMasterView() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Assign Date *</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Assign Date *</label>
                 <input
                   type="date"
                   required
                   value={assignForm.assignedDate}
                   onChange={(e) => setAssignForm({ ...assignForm, assignedDate: e.target.value })}
-                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Remarks (Optional)</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Remarks (Optional)</label>
                 <input
                   value={assignForm.remarks}
                   onChange={(e) => setAssignForm({ ...assignForm, remarks: e.target.value })}
                   placeholder="e.g., Handover at Kalamboli yard"
-                  className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                  className="w-full px-3 py-2 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
                 />
               </div>
-              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
-                <button type="button" onClick={() => setAssignTarget(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+                <button type="button" onClick={() => setAssignTarget(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
                   Cancel
                 </button>
-                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
+                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] text-white hover:bg-[var(--vl-accent-hover)] whitespace-nowrap shrink-0 cursor-pointer">
                   {saving ? 'Assigning...' : 'Assign Vehicle'}
                 </button>
               </div>
@@ -1039,21 +1168,21 @@ export function DriversMasterView() {
 
       {/* Unassign Vehicle Modal (from Driver Master List Page) */}
       {unassignTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md bg-white rounded-xl border border-slate-200 shadow-xl p-6">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 dark:bg-slate-950/75 p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-6">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <div>
-                <h3 className="font-display text-base font-bold text-slate-900">Unassign Vehicle</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">Unassign Vehicle</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   {unassignTarget.fullName} S/o {unassignTarget.fatherName}
                 </p>
               </div>
-              <button type="button" onClick={() => setUnassignTarget(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={() => setUnassignTarget(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
             {unassignError && (
-              <div className="mt-3 p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+              <div className="mt-3 p-2.5 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300">
                 {unassignError}
               </div>
             )}
@@ -1063,39 +1192,39 @@ export function DriversMasterView() {
                 const vehId = active?.vehicleId || unassignTarget.assignedVehicleId;
                 const since = active?.assignedDate || unassignTarget.vehicleAssignedFrom;
                 return (
-                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs space-y-1">
-                    <div className="text-slate-500">Currently Assigned Vehicle</div>
-                    <div className="font-mono font-bold text-slate-900">
+                  <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-1">
+                    <div className="text-slate-500 dark:text-slate-400">Currently Assigned Vehicle</div>
+                    <div className="font-mono font-bold text-slate-900 dark:text-slate-100">
                       {vehId ? vehicleMap.get(vehId) || `Vehicle #${vehId}` : '-'}
                     </div>
                     {since && (
-                      <div className="font-mono text-[11px] text-blue-700">Assigned Since: {since}</div>
+                      <div className="font-mono text-[11px] text-blue-700 dark:text-blue-400">Assigned Since: {since}</div>
                     )}
                   </div>
                 );
               })()}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Unassign Date *</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Unassign Date *</label>
                 <input
                   type="date"
                   required
                   min={activeAssignmentByDriver.get(unassignTarget.id)?.assignedDate || unassignTarget.vehicleAssignedFrom || undefined}
                   value={unassignForm.unassignedDate}
                   onChange={(e) => setUnassignForm({ ...unassignForm, unassignedDate: e.target.value })}
-                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300"
+                  className="w-full px-3 py-2 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Remarks (Optional)</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Remarks (Optional)</label>
                 <input
                   value={unassignForm.remarks}
                   onChange={(e) => setUnassignForm({ ...unassignForm, remarks: e.target.value })}
                   placeholder="e.g., Driver on leave / Vehicle shifted"
-                  className="w-full px-3 py-2 text-xs rounded-md border border-slate-300"
+                  className="w-full px-3 py-2 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
                 />
               </div>
-              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
-                <button type="button" onClick={() => setUnassignTarget(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+                <button type="button" onClick={() => setUnassignTarget(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
                   Cancel
                 </button>
                 <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-amber-600 text-white hover:bg-amber-700 cursor-pointer">
@@ -1109,30 +1238,30 @@ export function DriversMasterView() {
 
       {/* Driver Vehicle Assignment History Modal */}
       {historyTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-lg bg-white rounded-xl border border-slate-200 shadow-xl p-6">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 dark:bg-slate-950/75 p-4">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xl p-6">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <div>
-                <h3 className="font-display text-base font-bold text-slate-900">Vehicle Assignment History</h3>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">Vehicle Assignment History</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   {historyTarget.fullName} S/o {historyTarget.fatherName}
                 </p>
               </div>
-              <button type="button" onClick={() => setHistoryTarget(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={() => setHistoryTarget(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="mt-4 max-h-80 overflow-y-auto border border-slate-200 rounded-lg">
+            <div className="mt-4 max-h-80 overflow-y-auto border border-slate-200 dark:border-slate-800 rounded-lg">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                  <tr className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 font-semibold">
                     <th className="py-2 px-3">Vehicle No</th>
                     <th className="py-2 px-3">Assigned Date</th>
                     <th className="py-2 px-3">Unassigned Date</th>
                     <th className="py-2 px-3">Remarks</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                   {historyAssignments.length === 0 ? (
                     <tr>
                       <td colSpan={4} className="py-6 text-center text-slate-400">No vehicle assignment history found.</td>
@@ -1140,18 +1269,18 @@ export function DriversMasterView() {
                   ) : (
                     historyAssignments.map((a) => (
                       <tr key={a.id}>
-                        <td className="py-2 px-3 font-mono font-semibold text-slate-900">
+                        <td className="py-2 px-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
                           {vehicleMap.get(a.vehicleId) || `#${a.vehicleId}`}
                         </td>
-                        <td className="py-2 px-3 font-mono text-slate-700">{a.assignedDate}</td>
+                        <td className="py-2 px-3 font-mono text-slate-700 dark:text-slate-300">{a.assignedDate}</td>
                         <td className="py-2 px-3 font-mono">
                           {a.unassignedDate ? (
-                            <span className="text-slate-700">{a.unassignedDate}</span>
+                            <span className="text-slate-700 dark:text-slate-300">{a.unassignedDate}</span>
                           ) : (
-                            <span className="text-emerald-700 font-semibold">Active</span>
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Active</span>
                           )}
                         </td>
-                        <td className="py-2 px-3 text-slate-500">{a.remarks || '-'}</td>
+                        <td className="py-2 px-3 text-slate-500 dark:text-slate-400">{a.remarks || '-'}</td>
                       </tr>
                     ))
                   )}
@@ -1159,7 +1288,7 @@ export function DriversMasterView() {
               </table>
             </div>
             <div className="mt-4 flex justify-end">
-              <button type="button" onClick={() => setHistoryTarget(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">
+              <button type="button" onClick={() => setHistoryTarget(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
                 Close
               </button>
             </div>
@@ -1169,14 +1298,14 @@ export function DriversMasterView() {
 
       {printTarget && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setPrintTarget(null)}
         >
           <div
-            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full my-auto shadow-2xl overflow-hidden"
+            className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 max-w-3xl w-full my-auto shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between no-print">
+            <div className="bg-slate-900 dark:bg-slate-950 text-white px-4 py-3 flex items-center justify-between border-b border-slate-800 no-print">
               <span className="font-semibold text-xs">
                 Driver KYC Print — {printTarget.fullName} S/o {printTarget.fatherName}
               </span>
@@ -1218,7 +1347,7 @@ export function DriversMasterView() {
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print</span>
@@ -1232,7 +1361,7 @@ export function DriversMasterView() {
                 </button>
               </div>
             </div>
-            <div className="p-5 bg-slate-100 print:p-0 print:bg-white">
+            <div className="p-5 bg-slate-100 dark:bg-slate-950 print:p-0 print:bg-white">
               <DynamicPrintDocument
                 printConfig={driverTemplate.printConfig}
                 company={erp?.activeCompany}
@@ -1286,6 +1415,8 @@ export function DriversMasterView() {
           setAssignForm((prev) => ({ ...prev, vehicleId: String(created.id) }));
         }}
       />
+        </>
+      )}
     </div>
   );
 }

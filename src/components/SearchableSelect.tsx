@@ -1,5 +1,5 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Plus, Search, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, Plus, X } from 'lucide-react';
 
 export interface SelectOption {
   value: string;
@@ -43,11 +43,17 @@ function getAdjacentFocusable(
   return direction === 'next' ? focusables[idx + 1] || null : focusables[idx - 1] || null;
 }
 
+/**
+ * Direct-type high-speed combobox dropdown:
+ * - Click or Tab into the field and start typing immediately (no Enter needed first)
+ * - Auto-filters suggestions once 2 characters are typed
+ * - ArrowUp/ArrowDown navigate suggestions, Enter or Tab commits & moves smoothly to next input
+ */
 export function SearchableSelect({
   options,
   value,
   onChange,
-  placeholder = 'Select or type 2+ chars...',
+  placeholder = 'Type 2+ chars or select...',
   compact = false,
   required = false,
   allowEmpty = true,
@@ -73,10 +79,10 @@ export function SearchableSelect({
   variant?: 'default' | 'bilty';
 }) {
   const [open, setOpen] = useState(false);
+  const [isTyping, setIsTyping] = useState(false);
   const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(-1);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -85,7 +91,8 @@ export function SearchableSelect({
     [options, value]
   );
 
-  const trimmedQuery = query.trim();
+  const displayLabel = selected ? selected.label : allowCustom && value ? value : '';
+  const trimmedQuery = isTyping ? query.trim() : '';
   const isAutoFiltering = trimmedQuery.length >= 2;
 
   const filtered = useMemo(() => {
@@ -117,36 +124,20 @@ export function SearchableSelect({
     const onDocClick = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setOpen(false);
+        setIsTyping(false);
+        setQuery('');
+        setActiveIdx(-1);
       }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
-  useLayoutEffect(() => {
-    if (open && inputRef.current) {
-      inputRef.current.focus();
-      const len = inputRef.current.value.length;
-      inputRef.current.setSelectionRange(len, len);
-    }
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) {
-      setQuery('');
-      setActiveIdx(-1);
-    }
-  }, [open]);
-
   // Automatically highlight the top matching option once auto-filtering triggers (2+ chars)
   useEffect(() => {
     if (!open) return;
     if (isAutoFiltering) {
-      if (filtered.length > 0) {
-        setActiveIdx(0);
-      } else {
-        setActiveIdx(-1);
-      }
+      setActiveIdx(filtered.length > 0 ? 0 : -1);
     } else if (trimmedQuery.length === 1) {
       setActiveIdx(-1);
     }
@@ -158,13 +149,19 @@ export function SearchableSelect({
     }
   }, [open, activeIdx]);
 
-  const selectOption = (val: string, focusTrigger = false) => {
-    onChange(val);
+  const closeDropdown = () => {
     setOpen(false);
+    setIsTyping(false);
     setQuery('');
     setActiveIdx(-1);
-    if (focusTrigger) {
-      triggerRef.current?.focus();
+  };
+
+  const selectOption = (val: string, advanceFocus = false) => {
+    onChange(val);
+    closeDropdown();
+    if (advanceFocus && inputRef.current && wrapRef.current) {
+      const nextEl = getAdjacentFocusable(inputRef.current, wrapRef.current, 'next');
+      if (nextEl) nextEl.focus();
     }
   };
 
@@ -173,99 +170,92 @@ export function SearchableSelect({
       onChange(filtered[activeIdx].value);
       return true;
     }
-    if (filtered.length === 0 && customOptionAvailable) {
+    if (isTyping && trimmedQuery && filtered.length === 0 && allowCustom) {
       onChange(trimmedQuery);
+      return true;
+    }
+    if (isTyping && trimmedQuery === '' && allowEmpty && value) {
+      onChange('');
       return true;
     }
     return false;
   };
 
-  const moveFocusOut = (direction: 'next' | 'prev') => {
-    if (!triggerRef.current || !wrapRef.current) return;
-    const nextEl = getAdjacentFocusable(triggerRef.current, wrapRef.current, direction);
-    if (nextEl) {
-      nextEl.focus();
-    } else {
-      triggerRef.current.focus();
-    }
+  const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
+    if (disabled) return;
+    setOpen(true);
+    setIsTyping(false);
+    setQuery('');
+    const selectedIdx = value ? options.findIndex((o) => o.value === value) : -1;
+    setActiveIdx(selectedIdx >= 0 && selectedIdx < 60 ? selectedIdx : -1);
+    // Select text so user can immediately overwrite by typing
+    requestAnimationFrame(() => {
+      e.target.select();
+    });
   };
 
-  const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (disabled) return;
+    const nextVal = e.target.value;
+    setIsTyping(true);
+    setQuery(nextVal);
+    if (!open) setOpen(true);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (disabled) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      const selectedIdx = value ? filtered.findIndex((o) => o.value === value) : -1;
-      setActiveIdx(selectedIdx >= 0 ? selectedIdx : filtered.length > 0 ? 0 : -1);
-      setOpen(true);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      const selectedIdx = value ? filtered.findIndex((o) => o.value === value) : -1;
-      setActiveIdx(selectedIdx >= 0 ? selectedIdx : filtered.length > 0 ? filtered.length - 1 : -1);
-      setOpen(true);
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      e.stopPropagation();
-      setActiveIdx(-1);
-      setOpen((v) => !v);
-    } else if ((e.key === 'Backspace' || e.key === 'Delete') && !open && allowEmpty && value) {
-      e.preventDefault();
-      onChange('');
-    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      // Allow immediate typing on focused dropdown just like a native combobox
-      e.preventDefault();
-      setQuery(e.key);
-      setActiveIdx(-1);
-      setOpen(true);
-    }
-  };
-
-  const handleOpenKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (filtered.length > 0) {
+      if (!open) {
+        setOpen(true);
+        const selectedIdx = value ? filtered.findIndex((o) => o.value === value) : -1;
+        setActiveIdx(selectedIdx >= 0 ? selectedIdx : filtered.length > 0 ? 0 : -1);
+      } else if (filtered.length > 0) {
         setActiveIdx((idx) => (idx < 0 ? 0 : Math.min(idx + 1, filtered.length - 1)));
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (filtered.length > 0) {
+      if (!open) {
+        setOpen(true);
+        setActiveIdx(filtered.length > 0 ? filtered.length - 1 : -1);
+      } else if (filtered.length > 0) {
         setActiveIdx((idx) => (idx < 0 ? filtered.length - 1 : Math.max(idx - 1, 0)));
       }
     } else if (e.key === 'Enter') {
-      // Always prevent accidental form submission while navigating suggestions
-      e.preventDefault();
-      e.stopPropagation();
-      if (activeIdx >= 0 && filtered[activeIdx]) {
-        selectOption(filtered[activeIdx].value, true);
-      } else if (filtered.length === 0 && customOptionAvailable) {
-        selectOption(trimmedQuery, true);
-      } else if (allowCustom && trimmedQuery && filtered.length === 0) {
-        selectOption(trimmedQuery, true);
+      if (open) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeIdx >= 0 && filtered[activeIdx]) {
+          selectOption(filtered[activeIdx].value, true);
+        } else if (allowCustom && trimmedQuery && filtered.length === 0) {
+          selectOption(trimmedQuery, true);
+        } else if (isAutoFiltering && filtered.length > 0) {
+          selectOption(filtered[0].value, true);
+        } else {
+          closeDropdown();
+        }
       }
     } else if (e.key === 'Tab') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.shiftKey) {
-        commitHighlightedIfAny();
+      if (open) {
+        if (!e.shiftKey && (isTyping || activeIdx >= 0)) {
+          commitHighlightedIfAny();
+        }
+        closeDropdown();
       }
-      setOpen(false);
-      setQuery('');
-      setActiveIdx(-1);
-      moveFocusOut(e.shiftKey ? 'prev' : 'next');
+      // Let browser native Tab navigation advance smoothly to the next field in one keypress!
     } else if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      setOpen(false);
-      setQuery('');
-      setActiveIdx(-1);
-      triggerRef.current?.focus();
+      if (open) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeDropdown();
+      }
     }
   };
 
-  const displayLabel = selected ? selected.label : allowCustom && value ? value : '';
   const isBilty = variant === 'bilty';
-
   const showQuickAdd = Boolean(onQuickAdd && canQuickAdd && !disabled);
+  const inputDisplayValue = isTyping ? query : displayLabel;
 
   return (
     <div ref={wrapRef} className="flex items-center gap-1.5 w-full min-w-0">
@@ -280,109 +270,125 @@ export function SearchableSelect({
             className="sr-only"
           />
         )}
-        <button
-          ref={triggerRef}
-          type="button"
-          disabled={disabled}
-          aria-haspopup="listbox"
-          aria-expanded={open}
-          onClick={() => !disabled && setOpen((v) => !v)}
-          onKeyDown={handleTriggerKeyDown}
-          className={`w-full flex items-center justify-between gap-2 text-left bg-white transition-all duration-150 focus:outline-none disabled:bg-slate-100 cursor-pointer ${
+        <div
+          className={`w-full flex items-center justify-between gap-1 bg-white dark:bg-slate-900 transition-all duration-150 ${
+            disabled ? 'bg-slate-100 dark:bg-slate-800/70 opacity-75' : ''
+          } ${
             isBilty
               ? `rounded-[5px] border ${
                   open
-                    ? 'border-blue-600 ring-2 ring-blue-600/15 bg-blue-50/15'
-                    : 'border-slate-200/90 hover:border-slate-300 focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15'
-                } px-2.5 py-1.5 min-h-[32px]`
-              : `rounded-md border focus:ring-2 focus:ring-blue-600 ${
-                  open ? 'border-blue-600 ring-2 ring-blue-100' : 'border-slate-300 hover:border-slate-400'
-                } ${compact ? 'px-2.5 py-1.5 text-xs' : 'px-3 py-2 text-xs'}`
+                    ? 'border-blue-600 dark:border-blue-500 ring-2 ring-blue-600/15 bg-blue-50/15 dark:bg-blue-950/25'
+                    : 'border-slate-200/90 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600 focus-within:border-blue-600 focus-within:ring-2 focus-within:ring-blue-600/15'
+                } px-2.5 py-1 min-h-[32px]`
+              : `rounded-md border focus-within:ring-2 focus-within:ring-blue-600 ${
+                  open
+                    ? 'border-blue-600 dark:border-blue-500 ring-2 ring-blue-100 dark:ring-blue-900/40'
+                    : 'border-slate-300 dark:border-slate-700 hover:border-slate-400 dark:hover:border-slate-600'
+                } ${compact ? 'px-2.5 py-1 text-xs' : 'px-3 py-1.5 text-xs'}`
           }`}
         >
-          <span
-            className={`truncate ${
+          <input
+            ref={inputRef}
+            type="text"
+            role="combobox"
+            aria-expanded={open}
+            aria-autocomplete="list"
+            disabled={disabled}
+            value={inputDisplayValue}
+            placeholder={placeholder}
+            onFocus={handleFocus}
+            onClick={() => !disabled && !open && setOpen(true)}
+            onChange={handleInputChange}
+            onKeyDown={handleKeyDown}
+            className={`w-full min-w-0 bg-transparent border-0 outline-none focus:ring-0 p-0 ${
               isBilty
-                ? displayLabel
-                  ? 'text-[13px] leading-snug font-semibold text-slate-950 tracking-[-0.005em]'
-                  : 'text-xs font-normal text-slate-300'
-                : displayLabel
-                ? 'text-slate-900 font-medium'
-                : 'text-slate-400'
+                ? 'text-[13px] leading-snug font-semibold text-slate-950 dark:text-slate-100 placeholder:text-xs placeholder:font-normal placeholder:text-slate-400 dark:placeholder:text-slate-500'
+                : 'text-xs font-medium text-slate-900 dark:text-slate-100 placeholder:font-normal placeholder:text-slate-400 dark:placeholder:text-slate-500'
             }`}
-          >
-            {displayLabel || placeholder}
-          </span>
-          <span className="flex items-center gap-1 shrink-0">
-            {allowEmpty && Boolean(value) && !disabled && (
-              <span
-                role="button"
+          />
+          <span className="flex items-center gap-0.5 shrink-0">
+            {allowEmpty && Boolean(value || isTyping) && !disabled && (
+              <button
+                type="button"
                 tabIndex={-1}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   onChange('');
+                  setQuery('');
+                  setIsTyping(false);
+                  inputRef.current?.focus();
                 }}
-                className={`p-0.5 transition-colors ${
-                  isBilty ? 'text-slate-300 hover:text-slate-600' : 'text-slate-400 hover:text-slate-700'
-                }`}
+                className="p-0.5 text-slate-400 hover:text-slate-700 dark:text-slate-500 dark:hover:text-slate-200 transition-colors cursor-pointer"
                 title="Clear selection"
               >
                 <X className="w-3 h-3" />
-              </span>
+              </button>
             )}
-            <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform ${
-                open ? 'rotate-180 text-blue-600' : isBilty ? 'text-slate-300' : 'text-slate-400'
-              }`}
-            />
+            <button
+              type="button"
+              tabIndex={-1}
+              disabled={disabled}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onClick={() => {
+                if (disabled) return;
+                if (open) {
+                  closeDropdown();
+                } else {
+                  inputRef.current?.focus();
+                  setOpen(true);
+                }
+              }}
+              className="p-0.5 cursor-pointer"
+              aria-label="Toggle options"
+            >
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform ${
+                  open
+                    ? 'rotate-180 text-blue-600 dark:text-blue-400'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}
+              />
+            </button>
           </span>
-        </button>
+        </div>
 
         {open && (
-          <div
-            onKeyDown={handleOpenKeyDown}
-            className="absolute left-0 right-0 mt-1 z-50 bg-white border border-slate-200 rounded-lg shadow-xl overflow-hidden min-w-[220px]"
-          >
-            <div className="p-2 border-b border-slate-100 bg-slate-50/70">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Type 2+ chars to auto-filter..."
-                  className="w-full pl-8 pr-2 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-                />
-              </div>
-              <div className="mt-1 flex items-center justify-between text-[10px] px-0.5">
-                {trimmedQuery.length === 1 ? (
-                  <span className="text-amber-700 font-medium">
-                    Type 1 more character to auto-filter ({options.length} total)
-                  </span>
-                ) : isAutoFiltering ? (
-                  <span className="text-blue-700 font-medium">
-                    Showing {filtered.length} filtered match{filtered.length === 1 ? '' : 'es'}
-                  </span>
-                ) : (
-                  <span className="text-slate-500">
-                    Auto-filters after 2 characters · {options.length} available
-                  </span>
-                )}
-                <span className="text-slate-400 hidden sm:inline">↑↓ Tab / Enter</span>
-              </div>
+          <div className="absolute left-0 right-0 mt-1 z-50 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-xl overflow-hidden min-w-[220px]">
+            <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between text-[10px]">
+              {trimmedQuery.length === 1 ? (
+                <span className="text-amber-700 dark:text-amber-400 font-medium">
+                  Type 1 more char to filter ({options.length} total)
+                </span>
+              ) : isAutoFiltering ? (
+                <span className="text-blue-700 dark:text-blue-400 font-medium">
+                  {filtered.length} match{filtered.length === 1 ? '' : 'es'} for &ldquo;{trimmedQuery}&rdquo;
+                </span>
+              ) : (
+                <span className="text-slate-500 dark:text-slate-400">
+                  Start typing (2+ chars) · {options.length} options
+                </span>
+              )}
+              <span className="text-slate-400 dark:text-slate-500 hidden sm:inline">↑↓ Tab / Enter</span>
             </div>
 
-            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
               {customOptionAvailable && (
                 <button
                   type="button"
                   tabIndex={-1}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => selectOption(trimmedQuery, true)}
                   className={`w-full text-left px-3 py-2 text-xs flex items-center gap-1.5 font-medium cursor-pointer ${
                     filtered.length === 0
-                      ? 'bg-blue-100 text-blue-950 ring-1 ring-inset ring-blue-300'
-                      : 'bg-blue-50/60 hover:bg-blue-100/70 text-blue-800'
+                      ? 'bg-blue-100 dark:bg-blue-950/70 text-blue-950 dark:text-blue-100 ring-1 ring-inset ring-blue-300 dark:ring-blue-700'
+                      : 'bg-blue-50/60 dark:bg-blue-950/40 hover:bg-blue-100/70 dark:hover:bg-blue-950/60 text-blue-800 dark:text-blue-300'
                   }`}
                 >
                   <Plus className="w-3.5 h-3.5 shrink-0" />
@@ -391,7 +397,7 @@ export function SearchableSelect({
               )}
 
               {filtered.length === 0 ? (
-                <div className="px-3 py-4 text-center text-xs text-slate-400">
+                <div className="px-3 py-4 text-center text-xs text-slate-400 dark:text-slate-500">
                   No matching records found for &ldquo;{trimmedQuery}&rdquo;
                 </div>
               ) : (
@@ -406,23 +412,28 @@ export function SearchableSelect({
                       }}
                       type="button"
                       tabIndex={-1}
+                      onMouseDown={(e) => e.preventDefault()}
                       onMouseEnter={() => setActiveIdx(idx)}
-                      onClick={() => selectOption(opt.value, true)}
+                      onClick={() => selectOption(opt.value, false)}
                       className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors ${
                         isActive
-                          ? 'bg-blue-100/90 text-blue-950 ring-1 ring-inset ring-blue-300'
+                          ? 'bg-blue-100/90 dark:bg-blue-950/70 text-blue-950 dark:text-blue-100 ring-1 ring-inset ring-blue-300 dark:ring-blue-700'
                           : isSelected
-                          ? 'bg-blue-50 text-blue-900'
-                          : 'text-slate-800 hover:bg-blue-50/50'
+                          ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-900 dark:text-blue-200'
+                          : 'text-slate-800 dark:text-slate-200 hover:bg-blue-50/50 dark:hover:bg-slate-800'
                       }`}
                     >
                       <div className="min-w-0">
                         <div className="font-medium truncate">{opt.label}</div>
                         {opt.subLabel && (
-                          <div className="text-[11px] text-slate-500 truncate">{opt.subLabel}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {opt.subLabel}
+                          </div>
                         )}
                       </div>
-                      {isSelected && <Check className="w-3.5 h-3.5 text-blue-700 shrink-0" />}
+                      {isSelected && (
+                        <Check className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+                      )}
                     </button>
                   );
                 })
@@ -446,13 +457,13 @@ export function SearchableSelect({
             e.preventDefault();
             e.stopPropagation();
             const q = trimmedQuery || undefined;
-            setOpen(false);
+            closeDropdown();
             onQuickAdd?.(q);
           }}
           className={`no-print shrink-0 inline-flex items-center justify-center transition-colors cursor-pointer ${
             isBilty
-              ? 'w-[30px] h-[30px] rounded-[5px] border border-slate-200/90 bg-slate-50/80 text-slate-400 hover:bg-blue-50 hover:border-blue-300 hover:text-blue-700'
-              : `rounded-md border border-slate-300 bg-slate-50 text-blue-700 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-800 ${
+              ? 'w-[30px] h-[30px] rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800 text-slate-500 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 hover:border-blue-300 dark:hover:border-blue-700 hover:text-blue-700 dark:hover:text-blue-300'
+              : `rounded-md border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 hover:border-blue-400 dark:hover:border-blue-600 hover:text-blue-800 dark:hover:text-blue-300 ${
                   compact ? 'w-[30px] h-[30px]' : 'w-[34px] h-[34px]'
                 }`
           }`}

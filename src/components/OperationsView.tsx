@@ -1,14 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft,
   Building2,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   Download,
-  Eye,
   FileText,
-  MapPin,
   Paperclip,
   Pencil,
   Phone,
@@ -50,6 +45,23 @@ import { DynamicFieldsGrid } from './DynamicFieldsGrid';
 import { DynamicPrintDocument } from './DynamicPrintDocument';
 import { ListColumnCustomizer } from './ListColumnCustomizer';
 import { QuickAddMasterKind, QuickAddMasterModal } from './QuickAddMasterModal';
+import { applyBuiltinAutoFillRules } from '../shared/builtin-autofill';
+import { LoadingRegisterPanel } from './lr/LoadingRegisterPanel';
+import { LrBatchPrintAndQrModal } from './lr/LrBatchPrintAndQrModal';
+import { TripSettlementPanel } from './operations/TripSettlementPanel';
+import { Lr360View } from './Lr360View';
+import { LrRegisterRow } from '../shared/lr-register-types';
+import {
+  LR_LOADING_STATUSES,
+  OrderToLrPrefillDetail,
+  PartyOrderItem,
+} from '../shared/orders-types';
+import {
+  evaluateShortageAgainstRule,
+  FREIGHT_RATE_BASES,
+  matchShortageToleranceRule,
+  ShortageToleranceRuleRow,
+} from '../shared/erp-new-modules';
 
 type OpsQuickAddTarget =
   | {
@@ -105,8 +117,23 @@ interface LrRow {
   shortageQty: string | null;
   unloadingStatus: string;
   billingStatus: string;
+  podStatus?: string;
+  podReturnedDate?: string | null;
+  ewayBillNumber?: string | null;
+  ewayBillDate?: string | null;
+  ewayBillValidUntil?: string | null;
+  branchName?: string | null;
+  financialYear?: string | null;
+  orderId?: number | null;
+  orderPlanId?: number | null;
+  ownershipType?: string | null;
+  marketVendorId?: number | null;
+  loadingStatus?: string | null;
+  rateBasis?: string | null;
+  additionalDocDetails?: string | null;
   attachmentDocId: number | null;
   ocrExtractedData: Record<string, any> | null;
+  approvalStatus?: string;
   customFields?: Record<string, unknown>;
   createdAt?: string | null;
   updatedAt?: string | null;
@@ -118,6 +145,8 @@ interface DieselRow {
   vehicleId: number;
   driverId: number | null;
   supplierId: number | null;
+  lrId?: number | null;
+  lrNumber?: string | null;
   pumpName: string;
   quantityLitres: string;
   ratePerLitre: string;
@@ -133,12 +162,15 @@ interface ExpenseRow {
   id: number;
   expenseDate: string;
   vehicleId: number;
+  lrId?: number | null;
+  lrNumber?: string | null;
   category: string;
   amount: string;
   paymentMode: string;
   accountName: string;
   referenceNumber: string | null;
   remarks: string | null;
+  approvalStatus?: string;
   customFields?: Record<string, unknown>;
 }
 
@@ -159,15 +191,27 @@ interface ReferenceMini {
 }
 
 export interface OperationsViewProps {
-  initialTab?: 'lrs' | 'diesel' | 'expenses';
+  initialTab?: 'lrs' | 'diesel' | 'expenses' | 'trip_settlement';
   targetEdit?: ErpNavigateEditDetail | null;
   onTargetHandled?: () => void;
+  orderLrPrefill?: OrderToLrPrefillDetail | null;
+  onOrderLrPrefillHandled?: () => void;
+  targetLr360Id?: number | null;
+  onTargetLr360Handled?: () => void;
 }
 
-export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled }: OperationsViewProps = {}) {
+export function OperationsView({
+  initialTab = 'lrs',
+  targetEdit,
+  onTargetHandled,
+  orderLrPrefill,
+  onOrderLrPrefillHandled,
+  targetLr360Id,
+  onTargetLr360Handled,
+}: OperationsViewProps = {}) {
   const { erp, hasPermission } = useAuth();
   const { getModuleConfig, getListColumns } = useFormConfig();
-  const [tab, setTab] = useState<'lrs' | 'diesel' | 'expenses'>(initialTab);
+  const [tab, setTab] = useState<'lrs' | 'diesel' | 'expenses' | 'trip_settlement'>(initialTab);
   const [lrs, setLrs] = useState<LrRow[]>([]);
   const [diesel, setDiesel] = useState<DieselRow[]>([]);
   const [expenses, setExpenses] = useState<ExpenseRow[]>([]);
@@ -179,6 +223,8 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const [suppliers, setSuppliers] = useState<SupplierRow[]>([]);
   const [rates, setRates] = useState<FreightRateRef[]>([]);
   const [refs, setRefs] = useState<ReferenceMini[]>([]);
+  const [shortageRules, setShortageRules] = useState<ShortageToleranceRuleRow[]>([]);
+  const [partyOrders, setPartyOrders] = useState<PartyOrderItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -201,29 +247,29 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const effectiveLrTemplate = useMemo(() => {
     const lt = loadingFormTemplate.updatedAt ? Date.parse(loadingFormTemplate.updatedAt) : 0;
     const rt = lrEntryFormTemplate.updatedAt ? Date.parse(lrEntryFormTemplate.updatedAt) : 0;
-    if (rt > lt && lrEntryFormTemplate.templateKey !== 'current') return lrEntryFormTemplate;
+    const lrHasCustom =
+      lrEntryFormTemplate.templateKey !== 'current' ||
+      lrEntryFormTemplate.entryConfig.fields.some((f) => f.isCustom || f.key.startsWith('cf_'));
+    const loadingHasCustom =
+      loadingFormTemplate.templateKey !== 'current' ||
+      loadingFormTemplate.entryConfig.fields.some((f) => f.isCustom || f.key.startsWith('cf_'));
+    if (lrHasCustom && (!loadingHasCustom || rt > lt)) return lrEntryFormTemplate;
     return loadingFormTemplate;
   }, [loadingFormTemplate, lrEntryFormTemplate]);
   const unloadingFormTemplate = getModuleConfig('unloading');
   const dieselFormTemplate = getModuleConfig('diesel_entry');
   const expenseFormTemplate = getModuleConfig('vehicle_expense');
 
-  // Dedicated Loading Entry Details View Page & Document Preview
+  // Unified LR 360 Detail View
   const [viewingLr, setViewingLr] = useState<LrRow | null>(null);
-  const [viewFullDetails, setViewFullDetails] = useState(false);
-  const [viewingDoc, setViewingDoc] = useState<{
-    id: number;
-    fileName: string;
-    mimeType: string;
-    dataUrl: string;
-    createdAt?: string;
-  } | null>(null);
-  const [viewingDocLoading, setViewingDocLoading] = useState(false);
 
-  // Loading Register filters & pagination
-  const [lrStatusFilter, setLrStatusFilter] = useState<'all' | 'pending' | 'completed'>('all');
-  const [lrVesselFilter, setLrVesselFilter] = useState('');
-  const [lrPage, setLrPage] = useState(1);
+  // Upgraded Loading Register refresh counter & batch print/QR modal
+  const [registerRefreshToken, setRegisterRefreshToken] = useState(0);
+  const [registerTotalCount, setRegisterTotalCount] = useState<number | null>(null);
+  const [batchPrintModal, setBatchPrintModal] = useState<{
+    mode: 'batch_lr' | 'barcode_qr';
+    rows: LrRegisterRow[];
+  } | null>(null);
 
   // Pending / Uploaded OCR document & metadata for LR form (only persisted on Save)
   const [lrAttachmentDocId, setLrAttachmentDocId] = useState<number | null>(null);
@@ -252,6 +298,12 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const emptyLrForm = {
     lrNumber: '',
     lrDate: today,
+    orderId: '',
+    orderPlanId: '',
+    ownershipType: 'own' as 'own' | 'market',
+    marketVendorId: '',
+    loadingStatus: 'loaded',
+    rateBasis: 'per_mt',
     vehicleId: '',
     driverId: '',
     customerId: '',
@@ -264,7 +316,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     tareWeight: '',
     netWeight: '',
     freightRate: '',
-    gstRate: '5',
+    gstRate: '0',
     vesselDetails: '',
     freightOrderNumber: '',
     tankNumber: '',
@@ -272,6 +324,10 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     poNumber: '',
     gatePassNumber: '',
     terminalJetty: '',
+    ewayBillNumber: '',
+    ewayBillDate: '',
+    ewayBillValidUntil: '',
+    additionalDocDetails: '',
     remarks: '',
   };
 
@@ -280,6 +336,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     vehicleId: '',
     driverId: '',
     supplierId: '',
+    lrId: '',
     pumpName: '',
     quantityLitres: '',
     ratePerLitre: '91.40',
@@ -292,6 +349,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const emptyExpForm = {
     expenseDate: today,
     vehicleId: '',
+    lrId: '',
     category: 'Repairs & Maintenance',
     amount: '',
     paymentMode: 'bank' as 'bank' | 'cash' | 'fastag' | 'credit',
@@ -307,6 +365,8 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const [unloadCustomFields, setUnloadCustomFields] = useState<Record<string, unknown>>({});
   const [dieselCustomFields, setDieselCustomFields] = useState<Record<string, unknown>>({});
   const [expCustomFields, setExpCustomFields] = useState<Record<string, unknown>>({});
+  const [condBlockErrors, setCondBlockErrors] = useState<string[]>([]);
+  const [unloadCondBlockErrors, setUnloadCondBlockErrors] = useState<string[]>([]);
 
   const [unloadForm, setUnloadForm] = useState({
     unloadingDate: today,
@@ -323,7 +383,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const loadAll = useCallback(async () => {
     try {
       setLoading(true);
-      const [lrRes, dRes, eRes, cRes, pRes, vRes, drvRes, assignRes, sRes, rRes, refRes] = await Promise.all([
+      const [lrRes, dRes, eRes, cRes, pRes, vRes, drvRes, assignRes, sRes, rRes, refRes, srRes, ordRes] = await Promise.all([
         apiRequest<LrRow[]>('/api/operations/lrs'),
         apiRequest<DieselRow[]>('/api/operations/diesel'),
         apiRequest<ExpenseRow[]>('/api/operations/expenses'),
@@ -335,6 +395,10 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         apiRequest<SupplierRow[]>('/api/masters/suppliers'),
         apiRequest<FreightRateRef[]>('/api/masters/freight-rates'),
         apiRequest<ReferenceMini[]>('/api/masters/references'),
+        apiRequest<ShortageToleranceRuleRow[]>('/api/operations/shortage-rules').catch(
+          () => [] as ShortageToleranceRuleRow[]
+        ),
+        apiRequest<{ orders: PartyOrderItem[] }>('/api/orders').catch(() => ({ orders: [] as PartyOrderItem[] })),
       ]);
       setLrs(lrRes);
       setDiesel(dRes);
@@ -347,6 +411,9 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       setSuppliers(sRes);
       setRates(rRes);
       setRefs(refRes);
+      setShortageRules(srRes);
+      setPartyOrders(Array.isArray(ordRes?.orders) ? ordRes.orders : []);
+      setRegisterRefreshToken((t) => t + 1);
     } catch (err: any) {
       setError(err?.message || 'Failed to load operations data');
     } finally {
@@ -477,8 +544,9 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
 
   const computedLrFreight = useMemo(() => {
     const rate = Number(lrForm.freightRate || 0);
+    if (lrForm.rateBasis === 'fixed_trip') return rate;
     return computedLrNet > 0 ? computedLrNet * rate : rate;
-  }, [computedLrNet, lrForm.freightRate]);
+  }, [computedLrNet, lrForm.freightRate, lrForm.rateBasis]);
 
   const resolveDriverForVehicleOnDate = useCallback(
     (vehicleIdNum: number, dateStr: string): { driver: DriverRow | null; assignment: DriverVehicleAssignmentRow | null } => {
@@ -523,6 +591,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
 
   useEffect(() => {
     if (!drawerOpen || tab !== 'lrs') return;
+    if (lrForm.ownershipType === 'market') return;
     if (!lrForm.vehicleId || !lrForm.lrDate) {
       if (lrForm.driverId) {
         setLrForm((prev) => ({ ...prev, driverId: '' }));
@@ -543,29 +612,80 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       }
       return;
     }
+    if (lrForm.orderPlanId && lrForm.driverId) {
+      return;
+    }
     if (lrForm.driverId) {
       setLrForm((prev) => ({ ...prev, driverId: '' }));
     }
-  }, [drawerOpen, tab, editingId, lrForm.vehicleId, lrForm.lrDate, lrForm.driverId, matchedLrDriverInfo.driver]);
+  }, [
+    drawerOpen,
+    tab,
+    editingId,
+    lrForm.ownershipType,
+    lrForm.orderPlanId,
+    lrForm.vehicleId,
+    lrForm.lrDate,
+    lrForm.driverId,
+    matchedLrDriverInfo.driver,
+  ]);
+
+  const applyLrAutoFill = (
+    triggerField: string,
+    sourceRecord: Record<string, unknown> | null | undefined,
+    extraFormState: Record<string, unknown> = {}
+  ) => {
+    const activeCfg =
+      editingId && !effectiveLrTemplate.syncEditWithEntry
+        ? effectiveLrTemplate.editConfig
+        : effectiveLrTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField,
+      sourceRecord,
+      currentFormValues: { ...lrForm, ...extraFormState },
+      currentCustomFields: lrCustomFields,
+    });
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setLrCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
+    return formPatch;
+  };
 
   const handleVehicleSelect = (vehicleIdStr: string) => {
     const vid = Number(vehicleIdStr);
     const { driver } = resolveDriverForVehicleOnDate(vid, lrForm.lrDate);
+    const veh = vehicles.find((v) => String(v.id) === vehicleIdStr);
+    const driverIdStr = driver ? String(driver.id) : '';
+    const extraPatch = applyLrAutoFill(
+      'vehicleId',
+      veh
+        ? ({ ...veh, assignedDriverName: driver?.fullName || '' } as Record<string, unknown>)
+        : null,
+      { vehicleId: vehicleIdStr, driverId: driverIdStr }
+    );
     setLrForm((prev) => ({
       ...prev,
+      ...extraPatch,
       vehicleId: vehicleIdStr,
-      driverId: driver ? String(driver.id) : '',
+      driverId: driverIdStr,
     }));
   };
 
   const handleConsignorSelect = (consignorIdStr: string) => {
     const party = parties.find((p) => String(p.id) === consignorIdStr);
     const { customer, reason } = resolveBillingCustomerFromConsignor(party, customers);
+    const extraPatch = applyLrAutoFill(
+      'consignorId',
+      party ? (party as unknown as Record<string, unknown>) : null,
+      { consignorId: consignorIdStr }
+    );
     if (customer) {
       const matchedRate = rates.find((r) => r.customerId === customer.id);
       setCustomerAutoNote(`Auto-selected from Consignor (${reason})`);
       setLrForm((prev) => ({
         ...prev,
+        ...extraPatch,
         consignorId: consignorIdStr,
         customerId: String(customer.id),
         productName: matchedRate && !prev.productName ? matchedRate.productName : prev.productName,
@@ -577,23 +697,128 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       setCustomerAutoNote(null);
       setLrForm((prev) => ({
         ...prev,
+        ...extraPatch,
         consignorId: consignorIdStr,
       }));
     }
   };
 
+  const handleConsigneeSelect = (consigneeIdStr: string) => {
+    const party = parties.find((p) => String(p.id) === consigneeIdStr);
+    const extraPatch = applyLrAutoFill(
+      'consigneeId',
+      party ? (party as unknown as Record<string, unknown>) : null,
+      { consigneeId: consigneeIdStr }
+    );
+    setLrForm((prev) => ({
+      ...prev,
+      ...extraPatch,
+      consigneeId: consigneeIdStr,
+    }));
+  };
+
   const handleCustomerSelect = (customerIdStr: string) => {
     const cid = Number(customerIdStr);
     const matchedRate = rates.find((r) => r.customerId === cid);
+    const cust = customers.find((c) => c.id === cid);
+    const extraPatch = applyLrAutoFill(
+      'customerId',
+      cust ? (cust as unknown as Record<string, unknown>) : null,
+      { customerId: customerIdStr }
+    );
     setCustomerAutoNote(null);
     setLrForm((prev) => ({
       ...prev,
+      ...extraPatch,
       customerId: customerIdStr,
       productName: matchedRate && !prev.productName ? matchedRate.productName : prev.productName,
       loadingStation: matchedRate && !prev.loadingStation ? matchedRate.fromStation : prev.loadingStation,
       destinationStation: matchedRate && !prev.destinationStation ? matchedRate.toStation : prev.destinationStation,
       freightRate: matchedRate && !prev.freightRate ? matchedRate.rateAmount : prev.freightRate,
     }));
+  };
+
+  const handleDieselVehicleSelect = (vehicleIdStr: string) => {
+    const veh = vehicles.find((v) => String(v.id) === vehicleIdStr);
+    const activeCfg =
+      editingId && !dieselFormTemplate.syncEditWithEntry
+        ? dieselFormTemplate.editConfig
+        : dieselFormTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField: 'vehicleId',
+      sourceRecord: veh ? (veh as unknown as Record<string, unknown>) : null,
+      currentFormValues: dieselForm as unknown as Record<string, unknown>,
+      currentCustomFields: dieselCustomFields,
+    });
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setDieselCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
+    setDieselForm((prev) => ({ ...prev, ...formPatch, vehicleId: vehicleIdStr }));
+  };
+
+  const handleDieselDriverSelect = (driverIdStr: string) => {
+    const drv = drivers.find((d) => String(d.id) === driverIdStr);
+    const activeCfg =
+      editingId && !dieselFormTemplate.syncEditWithEntry
+        ? dieselFormTemplate.editConfig
+        : dieselFormTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField: 'driverId',
+      sourceRecord: drv ? (drv as unknown as Record<string, unknown>) : null,
+      currentFormValues: dieselForm as unknown as Record<string, unknown>,
+      currentCustomFields: dieselCustomFields,
+    });
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setDieselCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
+    setDieselForm((prev) => ({ ...prev, ...formPatch, driverId: driverIdStr }));
+  };
+
+  const handleDieselPumpSelect = (pumpVal: string) => {
+    const sup = suppliers.find(
+      (s) => s.supplierName.toLowerCase() === pumpVal.trim().toLowerCase()
+    );
+    const activeCfg =
+      editingId && !dieselFormTemplate.syncEditWithEntry
+        ? dieselFormTemplate.editConfig
+        : dieselFormTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField: 'supplierId',
+      sourceRecord: sup ? (sup as unknown as Record<string, unknown>) : null,
+      currentFormValues: dieselForm as unknown as Record<string, unknown>,
+      currentCustomFields: dieselCustomFields,
+    });
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setDieselCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
+    setDieselForm((prev) => ({
+      ...prev,
+      ...formPatch,
+      pumpName: pumpVal,
+      ...(sup ? { supplierId: String(sup.id) } : {}),
+    }));
+  };
+
+  const handleExpVehicleSelect = (vehicleIdStr: string) => {
+    const veh = vehicles.find((v) => String(v.id) === vehicleIdStr);
+    const activeCfg =
+      editingId && !expenseFormTemplate.syncEditWithEntry
+        ? expenseFormTemplate.editConfig
+        : expenseFormTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField: 'vehicleId',
+      sourceRecord: veh ? (veh as unknown as Record<string, unknown>) : null,
+      currentFormValues: expForm as unknown as Record<string, unknown>,
+      currentCustomFields: expCustomFields,
+    });
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setExpCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
+    setExpForm((prev) => ({ ...prev, ...formPatch, vehicleId: vehicleIdStr }));
   };
 
   const vehicleTypeNames = useMemo(
@@ -670,28 +895,22 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     }
   };
 
-  const openViewingLr = async (lr: LrRow) => {
+  const openViewingLr = (lr: LrRow) => {
     setTab('lrs');
     setViewingLr(lr);
-    setViewFullDetails(false);
-    setViewingDoc(null);
-    if (lr.attachmentDocId) {
-      try {
-        setViewingDocLoading(true);
-        const doc = await apiRequest<{
-          id: number;
-          fileName: string;
-          mimeType: string;
-          dataUrl: string;
-          createdAt?: string;
-        }>(`/api/operations/documents/${lr.attachmentDocId}`);
-        setViewingDoc(doc);
-      } catch {
-        setViewingDoc(null);
-      } finally {
-        setViewingDocLoading(false);
-      }
-    }
+  };
+
+  const openUnloadModalForLr = (lr: LrRow) => {
+    setUnloadCondBlockErrors([]);
+    setUnloadModalLr(lr);
+    setUnloadCustomFields(lr.customFields || {});
+    setUnloadForm({
+      unloadingDate: lr.unloadingDate || today,
+      grossWeight: '',
+      tareWeight: '',
+      unloadingNetWeight: lr.unloadingNetWeight || lr.netWeight,
+      remarks: lr.remarks || '',
+    });
   };
 
   const openCreateDrawer = () => {
@@ -700,6 +919,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     setError(null);
     setOcrNotice(null);
     setCustomerAutoNote(null);
+    setCondBlockErrors([]);
     if (tab === 'lrs') {
       setLrAttachmentDocId(null);
       setLrAttachmentName('');
@@ -709,7 +929,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       setLrForm({
         ...emptyLrForm,
         lrNumber: '',
-        gstRate: String(erp?.activeCompany.defaultGstRate || '5'),
+        gstRate: '0',
       });
     } else if (tab === 'diesel') {
       setDieselCustomFields({});
@@ -732,6 +952,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     setError(null);
     setOcrNotice(null);
     setCustomerAutoNote(null);
+    setCondBlockErrors([]);
     setLrAttachmentDocId(lr.attachmentDocId || null);
     setLrAttachmentName(lr.attachmentDocId ? `Attached Document #${lr.attachmentDocId}` : '');
     setPendingOcrSourceFile(null);
@@ -740,6 +961,12 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     setLrForm({
       lrNumber: lr.lrNumber,
       lrDate: lr.lrDate,
+      orderId: lr.orderId ? String(lr.orderId) : '',
+      orderPlanId: lr.orderPlanId ? String(lr.orderPlanId) : '',
+      ownershipType: lr.ownershipType === 'market' ? 'market' : 'own',
+      marketVendorId: lr.marketVendorId ? String(lr.marketVendorId) : '',
+      loadingStatus: lr.loadingStatus || (lr.unloadingStatus === 'completed' ? 'unloaded' : 'loaded'),
+      rateBasis: lr.rateBasis || 'per_mt',
       vehicleId: String(lr.vehicleId),
       driverId: String(lr.driverId),
       customerId: String(lr.customerId),
@@ -752,7 +979,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       tareWeight: lr.tareWeight,
       netWeight: lr.netWeight,
       freightRate: lr.freightRate,
-      gstRate: String(Number(lr.gstRate || erp?.activeCompany.defaultGstRate || 5)),
+      gstRate: '0',
       vesselDetails: lr.vesselDetails || '',
       freightOrderNumber: lr.freightOrderNumber || '',
       tankNumber: lr.tankNumber || '',
@@ -760,6 +987,10 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       poNumber: lr.poNumber || '',
       gatePassNumber: lr.gatePassNumber || '',
       terminalJetty: lr.terminalJetty || '',
+      ewayBillNumber: lr.ewayBillNumber || '',
+      ewayBillDate: lr.ewayBillDate || '',
+      ewayBillValidUntil: lr.ewayBillValidUntil || '',
+      additionalDocDetails: lr.additionalDocDetails || '',
       remarks: lr.remarks || '',
     });
     setDrawerOpen(true);
@@ -770,12 +1001,14 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     setEditingId(d.id);
     setError(null);
     setOcrNotice(null);
+    setCondBlockErrors([]);
     setDieselCustomFields(d.customFields || {});
     setDieselForm({
       entryDate: d.entryDate,
       vehicleId: String(d.vehicleId),
       driverId: d.driverId ? String(d.driverId) : '',
       supplierId: d.supplierId ? String(d.supplierId) : '',
+      lrId: d.lrId ? String(d.lrId) : '',
       pumpName: d.pumpName,
       quantityLitres: d.quantityLitres,
       ratePerLitre: d.ratePerLitre,
@@ -792,10 +1025,12 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     setEditingId(ex.id);
     setError(null);
     setOcrNotice(null);
+    setCondBlockErrors([]);
     setExpCustomFields(ex.customFields || {});
     setExpForm({
       expenseDate: ex.expenseDate,
       vehicleId: String(ex.vehicleId),
+      lrId: ex.lrId ? String(ex.lrId) : '',
       category: ex.category,
       amount: ex.amount,
       paymentMode: (ex.paymentMode as any) || 'bank',
@@ -842,6 +1077,57 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
       }
     }
   }, [targetEdit, lrs, diesel, expenses, onTargetHandled]);
+
+  // Module 2 -> Module 3 one-click "Create LR" handoff from Orders & Planning Board
+  useEffect(() => {
+    if (!orderLrPrefill) return;
+    setTab('lrs');
+    setViewingLr(null);
+    setEditingId(null);
+    editingBaseLrRef.current = null;
+    setError(null);
+    setCondBlockErrors([]);
+    setLrAttachmentDocId(null);
+    setLrAttachmentName('');
+    setPendingOcrSourceFile(null);
+    setLrOcrExtractedData(null);
+    setLrCustomFields({});
+    setCustomerAutoNote(
+      `Pre-filled from Party Order ${orderLrPrefill.orderNumber} (${orderLrPrefill.ownershipType === 'market' ? 'Market Vehicle' : 'Own Fleet'})`
+    );
+    setLrForm({
+      ...emptyLrForm,
+      lrDate: orderLrPrefill.lrDate || today,
+      orderId: String(orderLrPrefill.orderId),
+      orderPlanId: orderLrPrefill.orderPlanId ? String(orderLrPrefill.orderPlanId) : '',
+      ownershipType: orderLrPrefill.ownershipType,
+      marketVendorId: orderLrPrefill.marketVendorId ? String(orderLrPrefill.marketVendorId) : '',
+      loadingStatus: 'loaded',
+      rateBasis: orderLrPrefill.rateBasis || 'per_mt',
+      vehicleId: orderLrPrefill.vehicleId ? String(orderLrPrefill.vehicleId) : '',
+      driverId: orderLrPrefill.driverId ? String(orderLrPrefill.driverId) : '',
+      customerId: String(orderLrPrefill.customerId),
+      productName: orderLrPrefill.productName || '',
+      loadingStation: orderLrPrefill.loadingStation || '',
+      destinationStation: orderLrPrefill.destinationStation || '',
+      netWeight: orderLrPrefill.plannedQtyMt ? String(orderLrPrefill.plannedQtyMt) : '',
+      freightRate: orderLrPrefill.freightRate ? String(orderLrPrefill.freightRate) : '',
+      gstRate: '0',
+    });
+    setDrawerOpen(true);
+    onOrderLrPrefillHandled?.();
+  }, [orderLrPrefill, onOrderLrPrefillHandled]);
+
+  // Direct deep-link into Unified LR 360° Detail View
+  useEffect(() => {
+    if (!targetLr360Id || lrs.length === 0) return;
+    const match = lrs.find((l) => l.id === targetLr360Id);
+    if (match) {
+      setTab('lrs');
+      setViewingLr(match);
+      onTargetLr360Handled?.();
+    }
+  }, [targetLr360Id, lrs, onTargetLr360Handled]);
 
   const handleLrDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -942,7 +1228,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         tareWeight: f.tareWeight ? String(f.tareWeight) : prev.tareWeight,
         netWeight: f.netWeight ? String(f.netWeight) : prev.netWeight,
         freightRate: f.freightRate ? String(f.freightRate) : matchedRate && !prev.freightRate ? matchedRate.rateAmount : prev.freightRate,
-        gstRate: prev.gstRate || String(erp?.activeCompany.defaultGstRate || '5'),
+        gstRate: '0',
         vesselDetails: f.vesselDetails || prev.vesselDetails,
         freightOrderNumber: f.freightOrderNumber || prev.freightOrderNumber,
         tankNumber: f.tankNumber || prev.tankNumber,
@@ -950,6 +1236,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         poNumber: f.poNumber || prev.poNumber,
         gatePassNumber: f.gatePassNumber || prev.gatePassNumber,
         terminalJetty: f.terminalJetty || prev.terminalJetty,
+        additionalDocDetails: f.additionalDocDetails || prev.additionalDocDetails,
         remarks: f.remarks || prev.remarks,
       }));
     } else if (tab === 'diesel') {
@@ -995,6 +1282,10 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
 
   const handleSaveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (condBlockErrors.length > 0) {
+      setError(condBlockErrors[0]);
+      return;
+    }
     try {
       setSaving(true);
       setError(null);
@@ -1005,8 +1296,17 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           setSaving(false);
           return;
         }
+        if (lrForm.ownershipType === 'market' && !lrForm.marketVendorId) {
+          setError('Market Transport Vendor is required when Ownership Type is Market.');
+          setSaving(false);
+          return;
+        }
         if (!lrForm.driverId) {
-          setError(`No driver assigned to the selected vehicle on ${lrForm.lrDate}. Assign a driver in Driver Master first.`);
+          setError(
+            lrForm.ownershipType === 'market'
+              ? 'Select a driver for this market vehicle LR.'
+              : `No driver assigned to the selected vehicle on ${lrForm.lrDate}. Assign a driver in Driver Master first.`
+          );
           setSaving(false);
           return;
         }
@@ -1039,6 +1339,12 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         const body = {
           ...lrForm,
           lrNumber: trimmedLrNumber,
+          orderId: lrForm.orderId ? Number(lrForm.orderId) : null,
+          orderPlanId: lrForm.orderPlanId ? Number(lrForm.orderPlanId) : null,
+          ownershipType: lrForm.ownershipType,
+          marketVendorId: lrForm.ownershipType === 'market' && lrForm.marketVendorId ? Number(lrForm.marketVendorId) : null,
+          loadingStatus: lrForm.loadingStatus || 'loaded',
+          rateBasis: lrForm.rateBasis || 'per_mt',
           vehicleId: Number(lrForm.vehicleId),
           driverId: Number(lrForm.driverId),
           customerId: Number(lrForm.customerId),
@@ -1048,11 +1354,15 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           tareWeight: Number(lrForm.tareWeight || 0),
           netWeight: computedLrNet,
           freightRate: Number(lrForm.freightRate || 0),
-          gstRate: Number(lrForm.gstRate || erp?.activeCompany.defaultGstRate || 5),
+          gstRate: 0,
           vesselDetails: lrForm.vesselDetails.trim() || null,
           freightOrderNumber: lrForm.freightOrderNumber.trim() || null,
           tankNumber: lrForm.tankNumber.trim() || null,
           billOfEntry: lrForm.billOfEntry.trim() || null,
+          ewayBillNumber: lrForm.ewayBillNumber.trim() || null,
+          ewayBillDate: lrForm.ewayBillDate.trim() || null,
+          ewayBillValidUntil: lrForm.ewayBillValidUntil.trim() || null,
+          additionalDocDetails: lrForm.additionalDocDetails.trim() || null,
           attachmentDocId: finalAttachmentDocId || null,
           ocrExtractedData: lrOcrExtractedData || null,
           customFields: lrCustomFields,
@@ -1066,7 +1376,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         setPendingOcrSourceFile(null);
         setLrOcrExtractedData(null);
         if (viewingLr && savedLr && viewingLr.id === savedLr.id) {
-          void openViewingLr(savedLr);
+          openViewingLr(savedLr);
         } else if (!editingId) {
           setViewingLr(null);
         }
@@ -1083,6 +1393,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
             : matchedPumpSup
             ? matchedPumpSup.id
             : null,
+          lrId: dieselForm.lrId ? Number(dieselForm.lrId) : null,
           quantityLitres: Number(dieselForm.quantityLitres),
           ratePerLitre: Number(dieselForm.ratePerLitre),
           odometerReading: dieselForm.odometerReading ? Number(dieselForm.odometerReading) : null,
@@ -1097,6 +1408,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         const body = {
           ...expForm,
           vehicleId: Number(expForm.vehicleId),
+          lrId: expForm.lrId ? Number(expForm.lrId) : null,
           amount: Number(expForm.amount),
           customFields: expCustomFields,
         };
@@ -1119,6 +1431,10 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
   const handleRecordUnloading = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!unloadModalLr) return;
+    if (unloadCondBlockErrors.length > 0) {
+      setError(unloadCondBlockErrors[0]);
+      return;
+    }
     try {
       setSaving(true);
       setError(null);
@@ -1164,34 +1480,6 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     }
   };
 
-  const LR_PAGE_SIZE = 25;
-
-  const filteredLrs = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const vq = lrVesselFilter.trim().toLowerCase();
-    return lrs.filter((lr) => {
-      if (lrStatusFilter !== 'all' && lr.unloadingStatus !== lrStatusFilter) return false;
-      if (vq) {
-        const portMeta = `${lr.vesselDetails || ''} ${lr.freightOrderNumber || ''} ${lr.tankNumber || ''} ${lr.billOfEntry || ''}`.toLowerCase();
-        if (!portMeta.includes(vq)) return false;
-      }
-      if (!q) return true;
-      const haystack = `${lr.lrNumber} ${lr.lrDate} ${vehicleMap.get(lr.vehicleId) || ''} ${driverMap.get(lr.driverId) || ''} ${customerMap.get(lr.customerId) || ''} ${lr.consignorId ? partyMap.get(lr.consignorId) || '' : ''} ${lr.consigneeId ? partyMap.get(lr.consigneeId) || '' : ''} ${lr.productName} ${lr.loadingStation} ${lr.destinationStation} ${lr.vesselDetails || ''} ${lr.freightOrderNumber || ''} ${lr.tankNumber || ''} ${lr.billOfEntry || ''} ${lr.poNumber || ''}`.toLowerCase();
-      return haystack.includes(q);
-    });
-  }, [lrs, search, lrStatusFilter, lrVesselFilter, vehicleMap, driverMap, customerMap, partyMap]);
-
-  const totalLrPages = Math.max(1, Math.ceil(filteredLrs.length / LR_PAGE_SIZE));
-  const paginatedLrs = useMemo(() => {
-    const safePage = Math.min(lrPage, totalLrPages);
-    const start = (safePage - 1) * LR_PAGE_SIZE;
-    return filteredLrs.slice(start, start + LR_PAGE_SIZE);
-  }, [filteredLrs, lrPage, totalLrPages]);
-
-  useEffect(() => {
-    setLrPage(1);
-  }, [search, lrStatusFilter, lrVesselFilter]);
-
   const filteredDiesel = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return diesel;
@@ -1212,7 +1500,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     );
   }, [expenses, search, vehicleMap]);
 
-  const lrListModuleKey = lrStatusFilter === 'pending' ? 'unloading' : effectiveLrTemplate.moduleKey;
+  const lrListModuleKey = effectiveLrTemplate.moduleKey;
   const visibleLrCols = useMemo(
     () => getListColumns(lrListModuleKey).filter((c) => c.visible),
     [getListColumns, lrListModuleKey]
@@ -1289,9 +1577,9 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
             break;
           case 'freight':
             pushCol('freightRate', { label: 'Freight Rate (Rs)', value: (r) => r.freightRate });
-            pushCol('totalFreight', { label: 'Total Freight (Rs)', value: (r) => r.totalFreight });
-            pushCol('gstRate', { label: 'GST Rate (%)', value: (r) => r.gstRate });
-            pushCol('gstAmount', { label: 'GST Amount (Rs)', value: (r) => r.gstAmount });
+            pushCol('rateBasis', { label: 'Rate Basis', value: (r) => r.rateBasis || 'per_mt' });
+            pushCol('totalFreight', { label: 'Total Freight (Rs, Ex-GST)', value: (r) => r.totalFreight });
+            pushCol('loadingStatus', { label: 'Loading Status', value: (r) => r.loadingStatus || 'loaded' });
             break;
           case 'unloadingDate':
             pushCol('unloadingDate', { label: c.label || 'Unloading Date', value: (r) => r.unloadingDate || '' });
@@ -1317,7 +1605,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         }
       }
 
-      exportStructuredCsv('lr_loading_register', filteredLrs, cols);
+      exportStructuredCsv('lr_loading_register', lrs, cols);
       return;
     }
 
@@ -1414,26 +1702,34 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
     <>
     <div
       className={`space-y-5 ${
-        selectedPrintLr || selectedPrintUnloadLr || selectedPrintDiesel || selectedPrintExpense
+        selectedPrintLr ||
+        selectedPrintUnloadLr ||
+        selectedPrintDiesel ||
+        selectedPrintExpense ||
+        batchPrintModal
           ? 'no-print'
           : ''
       }`}
     >
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-slate-900">
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
             {tab === 'lrs'
               ? 'LR, Loading & Unloading Register'
               : tab === 'diesel'
               ? 'Diesel & Fuel Issues'
+              : tab === 'trip_settlement'
+              ? 'Trip-Wise Settlement & Profitability'
               : 'Vehicle Operating Expenses'}
           </h1>
-          <p className="text-xs text-slate-500 mt-1">
-            AI multi-document OCR entry · 2-char auto-filter master dropdowns · Full edit &amp; unloading shortage reconciliation
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            {tab === 'trip_settlement'
+              ? 'Link diesel & trip expenses to LRs · Track driver bhatta, shortage & net trip profit margin'
+              : 'AI multi-document OCR entry · e-Way Bill validity tracking · Full edit & unloading shortage reconciliation'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 no-print">
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
+          <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700">
             <button
               type="button"
               onClick={() => {
@@ -1441,10 +1737,12 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                 setViewingLr(null);
               }}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
-                tab === 'lrs' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                tab === 'lrs'
+                  ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              LRs ({lrs.length})
+              LRs ({registerTotalCount ?? lrs.length})
             </button>
             <button
               type="button"
@@ -1453,7 +1751,9 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                 setViewingLr(null);
               }}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
-                tab === 'diesel' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                tab === 'diesel'
+                  ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               Diesel ({diesel.length})
@@ -1465,13 +1765,29 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                 setViewingLr(null);
               }}
               className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
-                tab === 'expenses' ? 'bg-white text-blue-700 shadow-xs' : 'text-slate-600'
+                tab === 'expenses'
+                  ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
               Expenses ({expenses.length})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('trip_settlement');
+                setViewingLr(null);
+              }}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                tab === 'trip_settlement'
+                  ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Trip Settlement
+            </button>
           </div>
-          {hasPermission('operations.write') && (
+          {tab !== 'trip_settlement' && hasPermission('operations.write') && (
             <AiOcrButton
               label={
                 tab === 'lrs'
@@ -1486,30 +1802,36 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
               }}
             />
           )}
-          <ListColumnCustomizer
-            moduleKey={tab === 'lrs' ? lrListModuleKey : tab === 'diesel' ? 'diesel_entry' : 'vehicle_expense'}
-          />
-          <button
-            type="button"
-            onClick={handleExportOpsCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>CSV</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Print</span>
-          </button>
-          {hasPermission('operations.write') && (
+          {tab !== 'trip_settlement' && (
+            <ListColumnCustomizer
+              moduleKey={tab === 'lrs' ? lrListModuleKey : tab === 'diesel' ? 'diesel_entry' : 'vehicle_expense'}
+            />
+          )}
+          {tab !== 'lrs' && tab !== 'trip_settlement' && (
+            <button
+              type="button"
+              onClick={handleExportOpsCsv}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>CSV</span>
+            </button>
+          )}
+          {tab !== 'trip_settlement' && (
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Print</span>
+            </button>
+          )}
+          {tab !== 'trip_settlement' && hasPermission('operations.write') && (
             <button
               type="button"
               onClick={openCreateDrawer}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white whitespace-nowrap cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>
@@ -1520,395 +1842,69 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         </div>
       </div>
 
-      {/* Dedicated Loading Entry — Complete Details View Page */}
+      {/* Unified LR 360° Detail Workspace (Module 3) */}
       {tab === 'lrs' && viewingLr ? (
-        <div className="space-y-4">
-          {/* Top Action Bar */}
-          <div className="bg-white rounded-xl border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 no-print">
-            <div className="flex items-center gap-3 min-w-0">
-              <button
-                type="button"
-                onClick={() => setViewingLr(null)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>Back to Loading Register</span>
-              </button>
-              <div className="min-w-0">
-                <div className="text-xs text-slate-500 font-mono">
-                  Entry #{`LDG-${String(viewingLr.id).padStart(4, '0')}`} · {viewingLr.lrDate} ·{' '}
-                  {viewingLr.unloadingStatus === 'completed' ? 'Unloading Completed' : 'In Transit / Pending'}
-                </div>
-                <h2 className="font-display text-base font-bold text-slate-900 truncate">
-                  Loading Entry Details — LR {viewingLr.lrNumber}
-                </h2>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setViewFullDetails((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border cursor-pointer ${
-                  viewFullDetails
-                    ? 'bg-indigo-50 border-indigo-300 text-indigo-800'
-                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>{viewFullDetails ? 'Hide Full Details' : 'View Full Details'}</span>
-              </button>
-              {hasPermission('operations.write') && (
-                <button
-                  type="button"
-                  onClick={() => openEditLr(viewingLr)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  <span>Edit Entry</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSelectedPrintLr(viewingLr)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Print LR</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  downloadLoadingEntryPdf(
-                    {
-                      entryCode: `LDG-${String(viewingLr.id).padStart(4, '0')}`,
-                      companyName: erp?.activeCompany.name || 'Transport Company',
-                      companyLegalName: erp?.activeCompany.legalName,
-                      companyAddress: [erp?.activeCompany.address, erp?.activeCompany.city, erp?.activeCompany.state]
-                        .filter(Boolean)
-                        .join(', '),
-                      companyGstin: erp?.activeCompany.gstin,
-                      companyPhone: erp?.activeCompany.phone,
-                      lrNumber: viewingLr.lrNumber,
-                      lrDate: viewingLr.lrDate,
-                      vehicleNumber: vehicleMap.get(viewingLr.vehicleId) || `#${viewingLr.vehicleId}`,
-                      driverName: driverMap.get(viewingLr.driverId) || `#${viewingLr.driverId}`,
-                      consignorName: viewingLr.consignorId ? partyMap.get(viewingLr.consignorId) || '-' : '-',
-                      consigneeName: viewingLr.consigneeId ? partyMap.get(viewingLr.consigneeId) || '-' : '-',
-                      billingCustomerName: customerMap.get(viewingLr.customerId) || `#${viewingLr.customerId}`,
-                      productName: viewingLr.productName,
-                      loadingStation: viewingLr.loadingStation,
-                      destinationStation: viewingLr.destinationStation,
-                      grossWeight: viewingLr.grossWeight,
-                      tareWeight: viewingLr.tareWeight,
-                      netWeight: viewingLr.netWeight,
-                      freightRate: viewingLr.freightRate,
-                      totalFreight: viewingLr.totalFreight,
-                      unloadingStatus: viewingLr.unloadingStatus,
-                      unloadingDate: viewingLr.unloadingDate,
-                      unloadingNetWeight: viewingLr.unloadingNetWeight,
-                      shortageQty: viewingLr.shortageQty,
-                      vesselDetails: viewingLr.vesselDetails,
-                      freightOrderNumber: viewingLr.freightOrderNumber,
-                      tankNumber: viewingLr.tankNumber,
-                      billOfEntry: viewingLr.billOfEntry,
-                      poNumber: viewingLr.poNumber,
-                      gatePassNumber: viewingLr.gatePassNumber,
-                      remarks: viewingLr.remarks,
-                      createdAt: viewingLr.createdAt || viewingLr.lrDate,
-                      updatedAt: viewingLr.updatedAt || viewingLr.lrDate,
-                      hasAttachment: Boolean(viewingLr.attachmentDocId),
-                      ocrSummary: viewingLr.ocrExtractedData?.summary || null,
-                      customFields: viewingLr.customFields || {},
-                    },
-                    effectiveLrTemplate.printConfig
-                  )
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Download PDF</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* Left 2 Columns: Structured Details */}
-            <div className="lg:col-span-2 space-y-4">
-              {/* Basic Info & Party Info */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
-                    Basic Info
-                  </div>
-                  <dl className="grid grid-cols-2 gap-y-2.5 gap-x-3 text-xs">
-                    <div>
-                      <dt className="text-slate-500">Loading Entry No.</dt>
-                      <dd className="font-mono font-semibold text-slate-900">LDG-{String(viewingLr.id).padStart(4, '0')}</dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Loading Date</dt>
-                      <dd className="font-mono font-semibold text-slate-900">{viewingLr.lrDate}</dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">LR Number</dt>
-                      <dd className="font-mono font-bold text-blue-800">{viewingLr.lrNumber}</dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Vehicle Number</dt>
-                      <dd className="font-mono font-semibold text-slate-900">
-                        {vehicleMap.get(viewingLr.vehicleId) || `#${viewingLr.vehicleId}`}
-                      </dd>
-                    </div>
-                    <div className="col-span-2">
-                      <dt className="text-slate-500">Driver Name</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {driverMap.get(viewingLr.driverId) || `#${viewingLr.driverId}`}
-                      </dd>
-                    </div>
-                    <div className="col-span-2">
-                      <dt className="text-slate-500">Route</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {viewingLr.loadingStation} &rarr; {viewingLr.destinationStation}
-                      </dd>
-                    </div>
-                  </dl>
-                </div>
-
-                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
-                    Party Info
-                  </div>
-                  <dl className="space-y-2.5 text-xs">
-                    <div>
-                      <dt className="text-slate-500">Consignor</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {viewingLr.consignorId ? partyMap.get(viewingLr.consignorId) || `#${viewingLr.consignorId}` : 'Not linked'}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Consignee</dt>
-                      <dd className="font-semibold text-slate-900">
-                        {viewingLr.consigneeId ? partyMap.get(viewingLr.consigneeId) || `#${viewingLr.consigneeId}` : 'Not linked'}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt className="text-slate-500">Billing Customer</dt>
-                      <dd className="font-semibold text-blue-800">
-                        {customerMap.get(viewingLr.customerId) || `#${viewingLr.customerId}`}
-                      </dd>
-                    </div>
-                    <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                      <span>Billing Status: {viewingLr.billingStatus}</span>
-                      <span>Unloading: {viewingLr.unloadingStatus}</span>
-                    </div>
-                  </dl>
-                </div>
-              </div>
-
-              {/* Loading Details */}
-              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
-                  Loading Details
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs tabular-nums">
-                  <div className="col-span-2 sm:col-span-2">
-                    <div className="text-slate-500">Material / Product</div>
-                    <div className="font-semibold text-slate-900 mt-0.5">{viewingLr.productName}</div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Loading Weight (Net)</div>
-                    <div className="font-mono font-bold text-slate-900 mt-0.5">
-                      {Number(viewingLr.netWeight).toFixed(3)} MT
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Loading Rate</div>
-                    <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                      {formatINR(viewingLr.freightRate)} / MT
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Gross Weight</div>
-                    <div className="font-mono text-slate-800 mt-0.5">
-                      {Number(viewingLr.grossWeight || 0).toFixed(3)} MT
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Tare Weight</div>
-                    <div className="font-mono text-slate-800 mt-0.5">
-                      {Number(viewingLr.tareWeight || 0).toFixed(3)} MT
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Unloaded Weight</div>
-                    <div className="font-mono text-slate-800 mt-0.5">
-                      {viewingLr.unloadingNetWeight ? `${Number(viewingLr.unloadingNetWeight).toFixed(3)} MT` : 'Pending'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Total Amount</div>
-                    <div className="font-mono font-bold text-blue-900 text-sm mt-0.5">
-                      {formatINR(viewingLr.totalFreight)}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Additional Info (Vessel, FO, Tank, BE, PO, Gate Pass, Remarks) */}
-              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-2">
-                  Additional Info
-                </div>
-                <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                  <div>
-                    <dt className="text-slate-500">Vessel No.</dt>
-                    <dd className="font-mono font-semibold text-slate-900 mt-0.5">{viewingLr.vesselDetails || '-'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-slate-500">FO No.</dt>
-                    <dd className="font-mono font-semibold text-slate-900 mt-0.5">{viewingLr.freightOrderNumber || '-'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-slate-500">Tank No.</dt>
-                    <dd className="font-mono font-semibold text-slate-900 mt-0.5">{viewingLr.tankNumber || '-'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-slate-500">BE No.</dt>
-                    <dd className="font-mono font-semibold text-slate-900 mt-0.5">{viewingLr.billOfEntry || '-'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-slate-500">PO / D.O. No.</dt>
-                    <dd className="font-mono text-slate-800 mt-0.5">{viewingLr.poNumber || '-'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-slate-500">Gate Pass / Jetty</dt>
-                    <dd className="font-mono text-slate-800 mt-0.5">{viewingLr.gatePassNumber || viewingLr.terminalJetty || '-'}</dd>
-                  </div>
-                  <div className="col-span-2">
-                    <dt className="text-slate-500">Remarks</dt>
-                    <dd className="text-slate-800 mt-0.5">{viewingLr.remarks || '-'}</dd>
-                  </div>
-                  {viewingLr.customFields &&
-                    Object.keys(viewingLr.customFields).length > 0 &&
-                    Object.entries(viewingLr.customFields).map(([cfKey, cfVal]) => {
-                      const cfMeta = effectiveLrTemplate.entryConfig.fields.find((f) => f.key === cfKey);
-                      return (
-                        <div key={cfKey}>
-                          <dt className="text-slate-500">{cfMeta?.label || cfKey}</dt>
-                          <dd className="font-semibold text-slate-900 mt-0.5">
-                            {cfVal ? String(cfVal) : '-'}
-                          </dd>
-                        </div>
-                      );
-                    })}
-                </dl>
-              </div>
-
-              {/* Expanded Full Details (OCR Breakdown) */}
-              {viewFullDetails && (
-                <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 border-b border-slate-100 pb-2">
-                    Full OCR &amp; Master Audit Details
-                  </div>
-                  {viewingLr.ocrExtractedData ? (
-                    <div className="space-y-3 text-xs">
-                      <div className="text-slate-600">
-                        Source File: <strong className="font-mono text-slate-900">{viewingLr.ocrExtractedData.sourceFileName || '-'}</strong>
-                        {viewingLr.ocrExtractedData.scannedAt ? ` · Scanned ${String(viewingLr.ocrExtractedData.scannedAt).slice(0, 16).replace('T', ' ')}` : ''}
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {Object.entries(viewingLr.ocrExtractedData.fields || {}).map(([k, v]) => (
-                          <div key={k} className="px-2.5 py-1.5 rounded border border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
-                            <span className="text-slate-500 font-mono text-[11px]">{k}</span>
-                            <span className="font-medium text-slate-900 truncate">{String(v ?? '-')}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="text-xs text-slate-500">
-                      This entry was created manually without OCR extraction data. Shortage Qty: {Number(viewingLr.shortageQty || 0).toFixed(3)} MT · Unloading Date: {viewingLr.unloadingDate || 'Pending'}.
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Right Column: Document Info & Audit Dates */}
-            <div className="space-y-4">
-              <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                    Document Info
-                  </span>
-                  {viewingDoc && (
-                    <a
-                      href={viewingDoc.dataUrl}
-                      download={viewingDoc.fileName}
-                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 hover:underline"
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>Download</span>
-                    </a>
-                  )}
-                </div>
-
-                {viewingDocLoading ? (
-                  <div className="py-10 text-center text-xs text-slate-400">Loading original document...</div>
-                ) : viewingDoc ? (
-                  <div className="space-y-2">
-                    <div className="text-xs font-mono text-slate-700 truncate">{viewingDoc.fileName}</div>
-                    {viewingDoc.mimeType === 'application/pdf' ? (
-                      <iframe
-                        src={viewingDoc.dataUrl}
-                        title={viewingDoc.fileName}
-                        className="w-full h-72 rounded border border-slate-200 bg-slate-50"
-                      />
-                    ) : (
-                      <img
-                        src={viewingDoc.dataUrl}
-                        alt={viewingDoc.fileName}
-                        className="w-full max-h-72 object-contain rounded border border-slate-200 bg-slate-50"
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <div className="py-6 px-3 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 text-center text-xs text-slate-500">
-                    No original scan attached to this loading entry. Edit entry to attach a document.
-                  </div>
-                )}
-
-                <div className="pt-2 border-t border-slate-100 space-y-2 text-xs">
-                  <div>
-                    <div className="text-slate-500 text-[11px]">OCR-Extracted Summary</div>
-                    <div className="text-slate-800 mt-0.5">
-                      {viewingLr.ocrExtractedData?.summary || 'Manual Entry (No OCR summary)'}
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <div>
-                      <div className="text-slate-500 text-[11px]">Entry Creation Date</div>
-                      <div className="font-mono text-slate-800">
-                        {viewingLr.createdAt ? String(viewingLr.createdAt).slice(0, 10) : viewingLr.lrDate}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-500 text-[11px]">Last Updated Date</div>
-                      <div className="font-mono text-slate-800">
-                        {viewingLr.updatedAt ? String(viewingLr.updatedAt).slice(0, 10) : viewingLr.lrDate}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <Lr360View
+          lrId={viewingLr.id}
+          onBack={() => setViewingLr(null)}
+          onEdit={(id) => {
+            const found = lrs.find((r) => r.id === id) || viewingLr;
+            if (found) openEditLr(found);
+          }}
+          onPrint={(id) => {
+            const found = lrs.find((r) => r.id === id) || viewingLr;
+            if (found) setSelectedPrintLr(found);
+          }}
+          onRecordUnloading={(id) => {
+            const found = lrs.find((r) => r.id === id) || viewingLr;
+            if (found) openUnloadModalForLr(found);
+          }}
+        />
+      ) : tab === 'lrs' ? (
+        <>
+          {error && !drawerOpen && !unloadModalLr && (
+            <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300">{error}</div>
+          )}
+          <LoadingRegisterPanel
+            refreshToken={registerRefreshToken}
+            visibleColumns={visibleLrCols}
+            canWrite={hasPermission('operations.write')}
+            canOverrideBilled={hasPermission('finance.write')}
+            company={erp?.activeCompany}
+            logoUrl={branding.logoUrl}
+            signatureUrl={branding.signatureUrl}
+            printConfig={effectiveLrTemplate.printConfig}
+            printTemplateName={effectiveLrTemplate.printConfig.documentTitle || effectiveLrTemplate.templateKey}
+            customers={customers}
+            parties={parties}
+            vehicles={vehicles}
+            drivers={drivers}
+            consignorOptions={consignorOptions}
+            consigneeOptions={consigneeOptions}
+            customerOptions={customerOptions}
+            vehicleOptions={vehicleOptions}
+            stationOptions={stationOptions}
+            productOptions={productOptions}
+            onViewLr={(lr) => openViewingLr(lr)}
+            onEditLr={(lr) => openEditLr(lr)}
+            onPrintLr={(lr) => setSelectedPrintLr(lr)}
+            onPrintUnloadLr={(lr) => setSelectedPrintUnloadLr(lr)}
+            onOpenUnloadModal={(lr) => openUnloadModalForLr(lr)}
+            onDeleteLr={(lr) => setDeleteTarget({ kind: 'lrs', id: lr.id, label: lr.lrNumber })}
+            onDataMutated={() => loadAll()}
+            onRegisterCountChange={(count) => setRegisterTotalCount(count)}
+            onOpenBatchPrint={(mode, rows) => setBatchPrintModal({ mode, rows })}
+          />
+        </>
+      ) : tab === 'trip_settlement' ? (
+        <TripSettlementPanel
+          canWrite={hasPermission('operations.write')}
+          onSettled={() => void loadAll()}
+        />
       ) : (
       <>
-      {/* Quick Search & Filter Bar */}
-      <div className="bg-white p-3 rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 no-print">
+      {/* Quick Search & Filter Bar (Diesel & Expenses) */}
+      <div className="bg-white dark:bg-slate-900 p-3 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 no-print">
         <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
           <div className="relative flex-1 min-w-[220px] max-w-md">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1917,312 +1913,30 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={
-                tab === 'lrs'
-                  ? 'Search LR No, Vehicle, Consignor, Customer, Vessel, FO, Tank, BE...'
-                  : tab === 'diesel'
+                tab === 'diesel'
                   ? 'Filter diesel slips by Vehicle, Pump, or Invoice No...'
                   : 'Filter expenses by Vehicle, Category, or Ref No...'
               }
-              className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
-          {tab === 'lrs' && (
-            <>
-              <input
-                type="text"
-                value={lrVesselFilter}
-                onChange={(e) => setLrVesselFilter(e.target.value)}
-                placeholder="Filter Vessel / FO / Tank / BE..."
-                className="px-3 py-2 text-xs rounded-md border border-slate-200 w-48 focus:outline-none focus:ring-2 focus:ring-blue-600"
-              />
-              <select
-                value={lrStatusFilter}
-                onChange={(e) => setLrStatusFilter(e.target.value as any)}
-                className="px-3 py-2 text-xs rounded-md border border-slate-200 bg-white text-slate-700"
-              >
-                <option value="all">All Statuses</option>
-                <option value="pending">Pending Unloading</option>
-                <option value="completed">Unloaded</option>
-              </select>
-            </>
-          )}
         </div>
-        <span className="text-xs text-slate-500 font-mono">
-          Showing {tab === 'lrs' ? filteredLrs.length : tab === 'diesel' ? filteredDiesel.length : filteredExpenses.length} records
+        <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+          Showing {tab === 'diesel' ? filteredDiesel.length : filteredExpenses.length} records
         </span>
       </div>
 
       {error && !drawerOpen && !unloadModalLr && (
-        <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>
+        <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300">{error}</div>
       )}
 
       {/* Main Table */}
-      <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
         <div className="overflow-x-auto">
-          {tab === 'lrs' ? (
+          {tab === 'diesel' ? (
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                  {visibleLrCols.map((col, idx) => (
-                    <th
-                      key={col.key}
-                      className={`py-2.5 ${idx === 0 ? 'px-4' : 'px-3'} ${
-                        col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : ''
-                      }`}
-                    >
-                      {col.label}
-                    </th>
-                  ))}
-                  <th className="py-2.5 px-4 text-right no-print">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {loading ? (
-                  <tr><td colSpan={visibleLrCols.length + 1} className="py-8 text-center text-slate-400">Loading LR register...</td></tr>
-                ) : filteredLrs.length === 0 ? (
-                  <tr><td colSpan={visibleLrCols.length + 1} className="py-10 text-center text-slate-500">No LR entries match your filter. Create an LR or scan LR slips with AI OCR.</td></tr>
-                ) : (
-                  paginatedLrs.map((lr) => (
-                    <tr key={lr.id} className="hover:bg-blue-50/30 transition-colors">
-                      {visibleLrCols.map((col, idx) => {
-                        const pad = idx === 0 ? 'px-4' : 'px-3';
-                        switch (col.key) {
-                          case 'lrDateNo':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad}`}>
-                                <button
-                                  type="button"
-                                  onClick={() => void openViewingLr(lr)}
-                                  className="font-mono font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
-                                  title={`View complete details for LR ${lr.lrNumber}`}
-                                >
-                                  {lr.lrNumber}
-                                </button>
-                                <div className="font-mono text-slate-500">{lr.lrDate}</div>
-                              </td>
-                            );
-                          case 'vehicleDriver':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad}`}>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    navigateToEdit({
-                                      type: 'vehicle',
-                                      id: lr.vehicleId,
-                                      identifier: vehicleMap.get(lr.vehicleId),
-                                    })
-                                  }
-                                  className="font-mono font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
-                                  title={`Click to edit vehicle ${vehicleMap.get(lr.vehicleId) || lr.vehicleId}`}
-                                >
-                                  {vehicleMap.get(lr.vehicleId) || `#${lr.vehicleId}`}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    navigateToEdit({
-                                      type: 'driver',
-                                      id: lr.driverId,
-                                      identifier: driverMap.get(lr.driverId),
-                                    })
-                                  }
-                                  className="text-slate-500 hover:text-blue-700 hover:underline cursor-pointer text-left block truncate max-w-[180px]"
-                                  title="Click to edit driver"
-                                >
-                                  {driverMap.get(lr.driverId) || `#${lr.driverId}`}
-                                </button>
-                              </td>
-                            );
-                          case 'partiesRoute':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad}`}>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    navigateToEdit({
-                                      type: 'customer',
-                                      id: lr.customerId,
-                                      identifier: customerMap.get(lr.customerId),
-                                    })
-                                  }
-                                  className="font-semibold text-slate-900 hover:text-blue-700 hover:underline cursor-pointer text-left block"
-                                  title="Click to edit customer"
-                                >
-                                  {customerMap.get(lr.customerId) || `#${lr.customerId}`}
-                                </button>
-                                <div className="text-slate-600">{lr.loadingStation} &rarr; {lr.destinationStation} · <span className="font-medium text-indigo-700">{lr.productName}</span></div>
-                                {lr.consignorId && (
-                                  <div className="text-[11px] text-slate-500">
-                                    Consignor: {partyMap.get(lr.consignorId) || `#${lr.consignorId}`}
-                                    {lr.consigneeId ? ` → ${partyMap.get(lr.consigneeId) || `#${lr.consigneeId}`}` : ''}
-                                  </div>
-                                )}
-                              </td>
-                            );
-                          case 'portRefs':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} font-mono text-[11px] text-slate-600`}>
-                                <div>Vessel: <span className="text-slate-900">{lr.vesselDetails || '-'}</span></div>
-                                <div>FO: <span className="text-slate-900">{lr.freightOrderNumber || '-'}</span></div>
-                                <div>Tank: <span className="text-slate-900">{lr.tankNumber || '-'}</span> · BE: <span className="text-slate-900">{lr.billOfEntry || '-'}</span></div>
-                              </td>
-                            );
-                          case 'weights':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums`}>
-                                <div className="font-medium text-slate-900">{Number(lr.netWeight).toFixed(3)}</div>
-                                <div className="text-slate-500">
-                                  {lr.unloadingNetWeight ? Number(lr.unloadingNetWeight).toFixed(3) : 'Pending'}
-                                </div>
-                              </td>
-                            );
-                          case 'shortage':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums`}>
-                                <span className={Number(lr.shortageQty) > 0 ? 'text-amber-700 font-semibold' : 'text-slate-500'}>
-                                  {Number(lr.shortageQty || 0).toFixed(3)} MT
-                                </span>
-                              </td>
-                            );
-                          case 'freight':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums`}>
-                                <div className="font-semibold text-slate-900">{formatINR(lr.totalFreight)}</div>
-                              </td>
-                            );
-                          case 'unloadingDate':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} font-mono text-slate-600`}>
-                                {lr.unloadingDate || '-'}
-                              </td>
-                            );
-                          case 'unloadingStatus':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad}`}>
-                                {lr.unloadingStatus === 'completed' ? (
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-emerald-700 font-semibold">Completed ({lr.unloadingDate})</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setSelectedPrintUnloadLr(lr)}
-                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[10px] font-semibold cursor-pointer no-print"
-                                      title="Print / PDF Unloading Receipt"
-                                    >
-                                      <Printer className="w-3 h-3" />
-                                      <span>Slip</span>
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setUnloadModalLr(lr);
-                                      setUnloadCustomFields(lr.customFields || {});
-                                      setUnloadForm({
-                                        unloadingDate: today,
-                                        grossWeight: '',
-                                        tareWeight: '',
-                                        unloadingNetWeight: lr.netWeight,
-                                        remarks: lr.remarks || '',
-                                      });
-                                    }}
-                                    className="inline-flex items-center gap-1 text-blue-700 font-semibold hover:underline cursor-pointer"
-                                  >
-                                    <CheckCircle2 className="w-3.5 h-3.5" />
-                                    <span>Record Unloading</span>
-                                  </button>
-                                )}
-                              </td>
-                            );
-                          case 'consignee':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-700`}>
-                                {lr.consigneeId ? partyMap.get(lr.consigneeId) || '-' : '-'}
-                              </td>
-                            );
-                          case 'productName':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} font-medium text-indigo-700`}>
-                                {lr.productName}
-                              </td>
-                            );
-                          case 'billingStatus':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} uppercase text-[11px] font-semibold text-slate-700`}>
-                                {lr.billingStatus}
-                              </td>
-                            );
-                          case 'remarks':
-                            return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-500 truncate max-w-[200px]`}>
-                                {lr.remarks || '-'}
-                              </td>
-                            );
-                          default:
-                            return (
-                              <td
-                                key={col.key}
-                                className={`py-2.5 ${pad} text-slate-700 ${
-                                  col.align === 'right'
-                                    ? 'text-right font-mono tabular-nums'
-                                    : col.align === 'center'
-                                    ? 'text-center'
-                                    : ''
-                                }`}
-                              >
-                                {formatCustomFieldCellValue(lr.customFields?.[col.key])}
-                              </td>
-                            );
-                        }
-                      })}
-                      <td className="py-2.5 px-4 text-right whitespace-nowrap no-print">
-                        <button
-                          type="button"
-                          onClick={() => void openViewingLr(lr)}
-                          className="p-1.5 text-indigo-700 hover:text-indigo-900 hover:bg-indigo-50 rounded cursor-pointer mr-1"
-                          title="View Complete Loading Details"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPrintLr(lr)}
-                          className="p-1.5 text-blue-700 hover:text-blue-900 hover:bg-blue-50 rounded cursor-pointer mr-1"
-                          title="Print LR / Consignment Note (Bilty)"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                        </button>
-                        {hasPermission('operations.write') && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => openEditLr(lr)}
-                              className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer"
-                              title="Edit LR"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTarget({ kind: 'lrs', id: lr.id, label: lr.lrNumber })}
-                              className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer"
-                              title="Delete LR"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          ) : tab === 'diesel' ? (
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
                   {visibleDieselCols.map((col, idx) => (
                     <th
                       key={col.key}
@@ -2236,12 +1950,12 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                   <th className="py-2.5 px-4 text-right no-print">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                 {filteredDiesel.length === 0 ? (
-                  <tr><td colSpan={visibleDieselCols.length + 1} className="py-10 text-center text-slate-500">No diesel slips recorded yet.</td></tr>
+                  <tr><td colSpan={visibleDieselCols.length + 1} className="py-10 text-center text-slate-500 dark:text-slate-400">No diesel slips recorded yet.</td></tr>
                 ) : (
                   filteredDiesel.map((d) => (
-                    <tr key={d.id} className="hover:bg-blue-50/30 transition-colors">
+                    <tr key={d.id} className="hover:bg-blue-50/30 dark:hover:bg-slate-800/60 transition-colors">
                       {visibleDieselCols.map((col, idx) => {
                         const pad = idx === 0 ? 'px-4' : 'px-3';
                         switch (col.key) {
@@ -2251,12 +1965,19 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 <button
                                   type="button"
                                   onClick={() => openEditDiesel(d)}
-                                  className="font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
+                                  className="font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:underline cursor-pointer text-left block"
                                   title={`Click to edit diesel slip ${d.invoiceNumber || '#' + d.id}`}
                                 >
                                   {d.invoiceNumber || `Diesel Slip #${d.id}`}
                                 </button>
-                                <div className="text-slate-500">{d.entryDate} · {d.paymentMode}</div>
+                                <div className="text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                                  <span>{d.entryDate} · {d.paymentMode}</span>
+                                  {d.lrNumber && (
+                                    <span className="px-1.5 py-0.2 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-semibold">
+                                      LR #{d.lrNumber}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                             );
                           case 'vehicle':
@@ -2271,7 +1992,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                       identifier: vehicleMap.get(d.vehicleId),
                                     })
                                   }
-                                  className="text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
+                                  className="text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:underline cursor-pointer text-left block"
                                   title={`Click to edit vehicle ${vehicleMap.get(d.vehicleId) || d.vehicleId}`}
                                 >
                                   {vehicleMap.get(d.vehicleId) || `#${d.vehicleId}`}
@@ -2280,43 +2001,43 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                             );
                           case 'driver':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-600`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-slate-600 dark:text-slate-300`}>
                                 {d.driverId ? driverMap.get(d.driverId) || '-' : '-'}
                               </td>
                             );
                           case 'pumpName':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-700 font-medium`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-slate-700 dark:text-slate-200 font-medium`}>
                                 {d.pumpName}
                               </td>
                             );
                           case 'qtyRate':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-700`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-700 dark:text-slate-300`}>
                                 {Number(d.quantityLitres).toFixed(1)} L × ₹{Number(d.ratePerLitre).toFixed(2)}
                               </td>
                             );
                           case 'odometer':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-600`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-600 dark:text-slate-400`}>
                                 {d.odometerReading ? `${d.odometerReading.toLocaleString('en-IN')} km` : '-'}
                               </td>
                             );
                           case 'paymentMode':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} uppercase text-[11px] font-semibold text-slate-600`}>
+                              <td key={col.key} className={`py-2.5 ${pad} uppercase text-[11px] font-semibold text-slate-600 dark:text-slate-300`}>
                                 {d.paymentMode}
                               </td>
                             );
                           case 'totalAmount':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono font-semibold tabular-nums text-orange-800`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono font-semibold tabular-nums text-orange-800 dark:text-orange-400`}>
                                 {formatINR(d.totalAmount)}
                               </td>
                             );
                           case 'remarks':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-500 truncate max-w-[180px]`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-slate-500 dark:text-slate-400 truncate max-w-[180px]`}>
                                 {d.remarks || '-'}
                               </td>
                             );
@@ -2324,7 +2045,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                             return (
                               <td
                                 key={col.key}
-                                className={`py-2.5 ${pad} text-slate-700 ${
+                                className={`py-2.5 ${pad} text-slate-700 dark:text-slate-300 ${
                                   col.align === 'right'
                                     ? 'text-right font-mono tabular-nums'
                                     : col.align === 'center'
@@ -2332,7 +2053,11 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                     : ''
                                 }`}
                               >
-                                {formatCustomFieldCellValue(d.customFields?.[col.key])}
+                                {formatCustomFieldCellValue(
+                                  d.customFields?.[col.key],
+                                  undefined,
+                                  d.customFields?.[`${col.key}__label`]
+                                )}
                               </td>
                             );
                         }
@@ -2341,7 +2066,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                         <button
                           type="button"
                           onClick={() => setSelectedPrintDiesel(d)}
-                          className="p-1.5 text-blue-700 hover:text-blue-900 hover:bg-blue-50 rounded cursor-pointer mr-1"
+                          className="p-1.5 text-blue-700 dark:text-blue-400 hover:text-blue-900 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded cursor-pointer mr-1"
                           title="Print Diesel Issue Slip"
                         >
                           <Printer className="w-3.5 h-3.5" />
@@ -2351,7 +2076,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                             <button
                               type="button"
                               onClick={() => openEditDiesel(d)}
-                              className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer"
+                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
                               title="Edit diesel entry"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -2359,7 +2084,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                             <button
                               type="button"
                               onClick={() => setDeleteTarget({ kind: 'diesel', id: d.id, label: d.invoiceNumber || `Diesel #${d.id}` })}
-                              className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer"
+                              className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 cursor-pointer"
                               title="Delete diesel entry"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -2375,7 +2100,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           ) : (
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
                   {visibleExpenseCols.map((col, idx) => (
                     <th
                       key={col.key}
@@ -2389,18 +2114,18 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                   <th className="py-2.5 px-4 text-right no-print">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-xs">
                 {filteredExpenses.length === 0 ? (
-                  <tr><td colSpan={visibleExpenseCols.length + 1} className="py-10 text-center text-slate-500">No vehicle expenses recorded yet.</td></tr>
+                  <tr><td colSpan={visibleExpenseCols.length + 1} className="py-10 text-center text-slate-500 dark:text-slate-400">No vehicle expenses recorded yet.</td></tr>
                 ) : (
                   filteredExpenses.map((ex) => (
-                    <tr key={ex.id} className="hover:bg-blue-50/30 transition-colors">
+                    <tr key={ex.id} className="hover:bg-blue-50/30 dark:hover:bg-slate-800/60 transition-colors">
                       {visibleExpenseCols.map((col, idx) => {
                         const pad = idx === 0 ? 'px-4' : 'px-3';
                         switch (col.key) {
                           case 'expenseDate':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} font-mono text-slate-700`}>
+                              <td key={col.key} className={`py-2.5 ${pad} font-mono text-slate-700 dark:text-slate-300`}>
                                 {ex.expenseDate}
                               </td>
                             );
@@ -2416,7 +2141,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                       identifier: vehicleMap.get(ex.vehicleId),
                                     })
                                   }
-                                  className="text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
+                                  className="text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:underline cursor-pointer text-left block"
                                   title={`Click to edit vehicle ${vehicleMap.get(ex.vehicleId) || ex.vehicleId}`}
                                 >
                                   {vehicleMap.get(ex.vehicleId) || `#${ex.vehicleId}`}
@@ -2426,32 +2151,61 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                           case 'categoryRef':
                             return (
                               <td key={col.key} className={`py-2.5 ${pad}`}>
-                                <button
-                                  type="button"
-                                  onClick={() => openEditExpense(ex)}
-                                  className="font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer text-left block"
-                                  title="Click to edit expense"
-                                >
-                                  {ex.category}
-                                </button>
-                                <div className="text-slate-500">{ex.referenceNumber || '-'} {ex.remarks ? `· ${ex.remarks}` : ''}</div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={ex.approvalStatus === 'pending'}
+                                    onClick={() => openEditExpense(ex)}
+                                    className="font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:underline cursor-pointer text-left disabled:text-slate-600 dark:disabled:text-slate-400 disabled:no-underline disabled:cursor-not-allowed"
+                                    title={
+                                      ex.approvalStatus === 'pending'
+                                        ? 'Locked while awaiting decision in Approver Inbox'
+                                        : 'Click to edit expense'
+                                    }
+                                  >
+                                    {ex.category}
+                                  </button>
+                                  {ex.approvalStatus === 'pending' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/60 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                                      Pending Approval
+                                    </span>
+                                  )}
+                                  {ex.approvalStatus === 'approved' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900/60 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                      Approved
+                                    </span>
+                                  )}
+                                  {ex.approvalStatus === 'rejected' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/60 text-[10px] font-semibold text-red-700 dark:text-red-300">
+                                      Rejected
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                                  <span>{ex.referenceNumber || '-'} {ex.remarks ? `· ${ex.remarks}` : ''}</span>
+                                  {ex.lrNumber && (
+                                    <span className="px-1.5 py-0.2 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[10px] font-semibold font-mono">
+                                      LR #{ex.lrNumber}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                             );
                           case 'accountMode':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-600`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-slate-600 dark:text-slate-300`}>
                                 {ex.accountName} · <span className="uppercase">{ex.paymentMode}</span>
                               </td>
                             );
                           case 'amount':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono font-semibold tabular-nums text-rose-800`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-right font-mono font-semibold tabular-nums text-rose-800 dark:text-rose-400`}>
                                 {formatINR(ex.amount)}
                               </td>
                             );
                           case 'remarks':
                             return (
-                              <td key={col.key} className={`py-2.5 ${pad} text-slate-500 truncate max-w-[180px]`}>
+                              <td key={col.key} className={`py-2.5 ${pad} text-slate-500 dark:text-slate-400 truncate max-w-[180px]`}>
                                 {ex.remarks || '-'}
                               </td>
                             );
@@ -2459,7 +2213,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                             return (
                               <td
                                 key={col.key}
-                                className={`py-2.5 ${pad} text-slate-700 ${
+                                className={`py-2.5 ${pad} text-slate-700 dark:text-slate-300 ${
                                   col.align === 'right'
                                     ? 'text-right font-mono tabular-nums'
                                     : col.align === 'center'
@@ -2467,7 +2221,11 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                     : ''
                                 }`}
                               >
-                                {formatCustomFieldCellValue(ex.customFields?.[col.key])}
+                                {formatCustomFieldCellValue(
+                                  ex.customFields?.[col.key],
+                                  undefined,
+                                  ex.customFields?.[`${col.key}__label`]
+                                )}
                               </td>
                             );
                         }
@@ -2476,31 +2234,39 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                         <button
                           type="button"
                           onClick={() => setSelectedPrintExpense(ex)}
-                          className="p-1.5 text-blue-700 hover:text-blue-900 hover:bg-blue-50 rounded cursor-pointer mr-1"
+                          className="p-1.5 text-blue-700 dark:text-blue-400 hover:text-blue-900 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded cursor-pointer mr-1"
                           title="Print Expense Voucher"
                         >
                           <Printer className="w-3.5 h-3.5" />
                         </button>
-                        {hasPermission('operations.write') && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => openEditExpense(ex)}
-                              className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer"
-                              title="Edit expense"
+                        {hasPermission('operations.write') &&
+                          (ex.approvalStatus === 'pending' ? (
+                            <span
+                              title="Locked while Pending Approval in Approver Inbox"
+                              className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 text-[10px] font-semibold"
                             >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTarget({ kind: 'expenses', id: ex.id, label: `${ex.category} (${formatINR(ex.amount)})` })}
-                              className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer"
-                              title="Delete expense"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </>
-                        )}
+                              Locked
+                            </span>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditExpense(ex)}
+                                className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
+                                title="Edit expense"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget({ kind: 'expenses', id: ex.id, label: `${ex.category} (${formatINR(ex.amount)})` })}
+                                className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 cursor-pointer"
+                                title="Delete expense"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          ))}
                       </td>
                     </tr>
                   ))
@@ -2509,33 +2275,6 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
             </table>
           )}
         </div>
-        {tab === 'lrs' && totalLrPages > 1 && (
-          <div className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between text-xs no-print">
-            <span className="text-slate-600 font-mono">
-              Page {Math.min(lrPage, totalLrPages)} of {totalLrPages} ({filteredLrs.length} entries)
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={lrPage <= 1}
-                onClick={() => setLrPage((p) => Math.max(1, p - 1))}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-                <span>Prev</span>
-              </button>
-              <button
-                type="button"
-                disabled={lrPage >= totalLrPages}
-                onClick={() => setLrPage((p) => Math.min(totalLrPages, p + 1))}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 disabled:opacity-40 cursor-pointer"
-              >
-                <span>Next</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
       </div>
       </>
       )}
@@ -2545,26 +2284,26 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
         <div
           className={
             tab === 'lrs'
-              ? 'fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 p-3 sm:p-6'
-              : 'fixed inset-0 z-50 flex justify-end bg-slate-900/45'
+              ? 'fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-slate-950/80 p-3 sm:p-6'
+              : 'fixed inset-0 z-50 flex justify-end bg-slate-900/45 dark:bg-slate-950/75'
           }
         >
           <div
             className={
               tab === 'lrs'
-                ? 'w-full max-w-4xl max-h-[92vh] bg-[#f4f7fb] rounded-xl border border-slate-300 shadow-2xl overflow-y-auto p-4 sm:p-6 flex flex-col'
-                : 'w-full max-w-2xl bg-white h-full overflow-y-auto border-l border-slate-200 p-6 flex flex-col shadow-2xl'
+                ? 'w-full max-w-4xl max-h-[92vh] bg-[#f4f7fb] dark:bg-slate-950 rounded-xl border border-slate-300 dark:border-slate-800 shadow-2xl overflow-y-auto p-4 sm:p-6 flex flex-col'
+                : 'w-full max-w-2xl bg-white dark:bg-slate-900 h-full overflow-y-auto border-l border-slate-200 dark:border-slate-800 p-6 flex flex-col shadow-2xl'
             }
           >
             <div
               className={
                 tab === 'lrs'
-                  ? 'flex items-center justify-between gap-3 pb-3.5 -mx-4 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 pt-4 bg-white border-b border-slate-200/90'
-                  : 'flex items-center justify-between gap-3 pb-3 border-b border-slate-200'
+                  ? 'flex items-center justify-between gap-3 pb-3.5 -mx-4 sm:-mx-6 -mt-4 sm:-mt-6 px-4 sm:px-6 pt-4 bg-white dark:bg-slate-900 border-b border-slate-200/90 dark:border-slate-800'
+                  : 'flex items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800'
               }
             >
               <div>
-                <h2 className="font-display text-lg font-bold text-slate-900">
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
                   {editingId
                     ? tab === 'lrs'
                       ? 'Edit Lorry Receipt (LR Entry)'
@@ -2577,7 +2316,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                     ? 'Record Diesel Issue'
                     : 'Log Vehicle Expense'}
                 </h2>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Dropdowns auto-filter after 2 characters · Or scan slips with AI OCR
                 </p>
               </div>
@@ -2589,7 +2328,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                       const saved = lrs.find((l) => l.id === editingId);
                       if (saved) setSelectedPrintLr(saved);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
                     <Printer className="w-3.5 h-3.5" />
                     <span>Print LR</span>
@@ -2606,7 +2345,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                     setDrawerOpen(false);
                     setEditingId(null);
                   }}
-                  className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -2614,18 +2353,18 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
             </div>
 
             {ocrNotice && (
-              <div className="mt-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-900 flex items-center justify-between gap-2">
+              <div className="mt-4 p-3 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900/60 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5">
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                   <span>{ocrNotice}</span>
                 </span>
-                <button type="button" onClick={() => setOcrNotice(null)} className="text-indigo-500 cursor-pointer">
+                <button type="button" onClick={() => setOcrNotice(null)} className="text-indigo-500 dark:text-indigo-400 cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
 
-            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>}
+            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300">{error}</div>}
 
             <form onSubmit={handleSaveSubmit} className="mt-4 space-y-4 flex-1">
               {tab === 'lrs' ? (() => {
@@ -2641,9 +2380,9 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                   : 'Select Vehicle & Date first';
 
                 const attachmentBar = (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
-                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 rounded-md bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
-                      <Paperclip className="w-3.5 h-3.5 text-blue-700" />
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                      <Paperclip className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                       <span>
                         {lrAttachmentName
                           ? `Attached: ${lrAttachmentName}`
@@ -2664,7 +2403,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                           setLrAttachmentName('');
                           setPendingOcrSourceFile(null);
                         }}
-                        className="text-[11px] text-slate-500 hover:text-red-700 cursor-pointer"
+                        className="text-[11px] text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 cursor-pointer"
                       >
                         Remove attachment
                       </button>
@@ -2684,6 +2423,17 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                         customFields={lrCustomFields}
                         onCustomFieldChange={(k, v) =>
                           setLrCustomFields((prev) => ({ ...prev, [k]: v }))
+                        }
+                        onBatchValuesChange={({ standardPatch, customPatch }) => {
+                          if (standardPatch && Object.keys(standardPatch).length > 0) {
+                            setLrForm((prev) => ({ ...prev, ...standardPatch }));
+                          }
+                          if (customPatch && Object.keys(customPatch).length > 0) {
+                            setLrCustomFields((prev) => ({ ...prev, ...customPatch }));
+                          }
+                        }}
+                        onValidationStateChange={({ blockErrors }) =>
+                          setCondBlockErrors(blockErrors)
                         }
                         consignorOptions={consignorOptions}
                         consigneeOptions={consigneeOptions}
@@ -2725,7 +2475,13 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                           effectiveNetWeight: computedLrNet,
                           totalFreight: computedLrFreight,
                         }}
-                        onChange={(patch) => setLrForm((prev) => ({ ...prev, ...patch }))}
+                        onChange={(patch) => {
+                          if (patch.consigneeId !== undefined) {
+                            handleConsigneeSelect(patch.consigneeId);
+                          } else {
+                            setLrForm((prev) => ({ ...prev, ...patch }));
+                          }
+                        }}
                         onConsignorChange={handleConsignorSelect}
                         onVehicleChange={handleVehicleSelect}
                         canQuickAdd={canQuickAddMaster}
@@ -2770,13 +2526,166 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                         }
                       />
 
-                      <div className="rounded-lg border border-slate-200/90 bg-white p-3.5 space-y-3 shadow-xs">
-                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">
-                          Billing Customer, Freight Rate &amp; Document Attachment
+                      {/* Module 2/3: Order Link, Fleet Ownership (Own vs Market), Status & Rate Basis */}
+                      <div className="rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3 shadow-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            Order Dispatch Link, Fleet Ownership &amp; Loading Status
+                          </span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            GST is applied strictly at Freight Billing stage
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                              Party Order (Optional)
+                            </label>
+                            <select
+                              value={lrForm.orderId}
+                              onChange={(e) => {
+                                const ordId = e.target.value;
+                                const ord = partyOrders.find((o) => String(o.id) === ordId);
+                                setLrForm((prev) => ({
+                                  ...prev,
+                                  orderId: ordId,
+                                  ...(ord
+                                    ? {
+                                        customerId: prev.customerId || String(ord.customerId),
+                                        productName: prev.productName || ord.productName,
+                                        loadingStation: prev.loadingStation || ord.loadingLocation,
+                                        destinationStation: prev.destinationStation || ord.destinationStation,
+                                        freightRate: prev.freightRate || (ord.freightRate ? String(ord.freightRate) : ''),
+                                        rateBasis: ord.rateBasis || prev.rateBasis,
+                                      }
+                                    : {}),
+                                }));
+                              }}
+                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                            >
+                              <option value="">Direct / Unlinked LR</option>
+                              {partyOrders
+                                .filter((o) => o.status !== 'cancelled')
+                                .map((o) => (
+                                  <option key={o.id} value={String(o.id)}>
+                                    {o.orderNumber} — {o.customerName} ({o.productName}, {o.pendingToLoadMt.toFixed(1)} MT left)
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                              Fleet Ownership
+                            </label>
+                            <select
+                              value={lrForm.ownershipType}
+                              onChange={(e) =>
+                                setLrForm((prev) => ({
+                                  ...prev,
+                                  ownershipType: e.target.value === 'market' ? 'market' : 'own',
+                                  marketVendorId: e.target.value === 'market' ? prev.marketVendorId : '',
+                                }))
+                              }
+                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                            >
+                              <option value="own">Own Fleet Vehicle</option>
+                              <option value="market">Hired Market Vehicle</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                              Loading Status
+                            </label>
+                            <select
+                              value={lrForm.loadingStatus}
+                              onChange={(e) => setLrForm((prev) => ({ ...prev, loadingStatus: e.target.value }))}
+                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                            >
+                              {LR_LOADING_STATUSES.map((s) => (
+                                <option key={s.key} value={s.key}>
+                                  {s.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                              Rate Basis
+                            </label>
+                            <select
+                              value={lrForm.rateBasis}
+                              onChange={(e) => setLrForm((prev) => ({ ...prev, rateBasis: e.target.value }))}
+                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                            >
+                              {FREIGHT_RATE_BASES.map((rb) => (
+                                <option key={rb.key} value={rb.key}>
+                                  {rb.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {lrForm.ownershipType === 'market' && (
+                            <>
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                                  Market Transport Vendor *
+                                </label>
+                                <select
+                                  required
+                                  value={lrForm.marketVendorId}
+                                  onChange={(e) =>
+                                    setLrForm((prev) => ({ ...prev, marketVendorId: e.target.value }))
+                                  }
+                                  className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                                >
+                                  <option value="">Select Market Transport Vendor...</option>
+                                  {suppliers.map((s) => (
+                                    <option key={s.id} value={String(s.id)}>
+                                      {s.supplierName} {s.supplierType ? `(${s.supplierType})` : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                                  Market Vehicle Driver *
+                                </label>
+                                <SearchableSelect
+                                  required
+                                  variant="bilty"
+                                  options={driverOptions}
+                                  value={lrForm.driverId}
+                                  onChange={(val) => setLrForm((prev) => ({ ...prev, driverId: val }))}
+                                  placeholder="Select driver for market vehicle..."
+                                />
+                              </div>
+                            </>
+                          )}
+
+                          <div className="sm:col-span-4">
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                              Additional Document Details (Seal No., Weighbridge Slip, Port Ref)
+                            </label>
+                            <input
+                              value={lrForm.additionalDocDetails}
+                              onChange={(e) =>
+                                setLrForm((prev) => ({ ...prev, additionalDocDetails: e.target.value }))
+                              }
+                              placeholder="Optional seal numbers, weighbridge slip refs, customs / jetty docs..."
+                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] text-slate-950 dark:text-slate-100 placeholder:text-slate-300 dark:placeholder:text-slate-600 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3 shadow-xs">
+                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Billing Customer, Freight Rate (Ex-GST) &amp; Document Attachment
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                           <div className="sm:col-span-3">
-                            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                               {activeLrFormCfg.fields.find((f) => f.key === 'customerId')?.label ||
                                 'Billing Customer'}{' '}
                               (auto-selected from Consignor · manual override allowed) *
@@ -2793,11 +2702,11 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                               quickAddTitle="Quick Add Billing Customer"
                             />
                             {customerAutoNote && (
-                              <p className="text-[11px] text-emerald-700 font-medium mt-1">{customerAutoNote}</p>
+                              <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium mt-1">{customerAutoNote}</p>
                             )}
                           </div>
                           <div>
-                            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                            <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                               {activeLrFormCfg.fields.find((f) => f.key === 'freightRate')?.label ||
                                 'Freight Rate (₹/MT)'}{' '}
                               *
@@ -2809,14 +2718,14 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                               value={lrForm.freightRate}
                               onChange={(e) => setLrForm({ ...lrForm, freightRate: e.target.value })}
                               placeholder="0.00"
-                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono font-semibold tabular-nums text-right text-slate-950 placeholder:text-slate-300 placeholder:font-normal rounded-[5px] border border-slate-200/90 hover:border-slate-300 bg-white transition-all duration-150 focus:outline-none focus:border-blue-600 focus:bg-blue-50/15 focus:ring-2 focus:ring-blue-600/15"
+                              className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono font-semibold tabular-nums text-right text-slate-950 dark:text-slate-100 placeholder:text-slate-300 dark:placeholder:text-slate-600 placeholder:font-normal rounded-[5px] border border-slate-200/90 dark:border-slate-700 hover:border-slate-300 bg-white dark:bg-slate-950 transition-all duration-150 focus:outline-none focus:border-blue-600 focus:bg-blue-50/15 focus:ring-2 focus:ring-blue-600/15"
                             />
                           </div>
 
                           {(activeLrFormCfg.fields.find((f) => f.key === 'gatePassNumber')?.visible ??
                             true) && (
                             <div>
-                              <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                              <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                                 {activeLrFormCfg.fields.find((f) => f.key === 'gatePassNumber')
                                   ?.label || 'Gate Pass / Jetty'}
                               </label>
@@ -2826,7 +2735,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                   setLrForm({ ...lrForm, gatePassNumber: e.target.value })
                                 }
                                 placeholder="Gate Pass / Jetty..."
-                                className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono font-semibold text-slate-950 placeholder:text-slate-300 placeholder:font-normal rounded-[5px] border border-slate-200/90 hover:border-slate-300 bg-white transition-all duration-150 focus:outline-none focus:border-blue-600 focus:bg-blue-50/15 focus:ring-2 focus:ring-blue-600/15"
+                                className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono font-semibold text-slate-950 dark:text-slate-100 placeholder:text-slate-300 dark:placeholder:text-slate-600 placeholder:font-normal rounded-[5px] border border-slate-200/90 dark:border-slate-700 hover:border-slate-300 bg-white dark:bg-slate-950 transition-all duration-150 focus:outline-none focus:border-blue-600 focus:bg-blue-50/15 focus:ring-2 focus:ring-blue-600/15"
                               />
                             </div>
                           )}
@@ -2834,7 +2743,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                           {(activeLrFormCfg.fields.find((f) => f.key === 'remarks')?.visible ??
                             true) && (
                             <div className="sm:col-span-3">
-                              <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                              <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
                                 {activeLrFormCfg.fields.find((f) => f.key === 'remarks')?.label ||
                                   'Remarks'}
                               </label>
@@ -2842,10 +2751,58 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 value={lrForm.remarks}
                                 onChange={(e) => setLrForm({ ...lrForm, remarks: e.target.value })}
                                 placeholder="Optional trip / loading notes..."
-                                className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 placeholder:text-slate-300 placeholder:font-normal rounded-[5px] border border-slate-200/90 hover:border-slate-300 bg-white transition-all duration-150 focus:outline-none focus:border-blue-600 focus:bg-blue-50/15 focus:ring-2 focus:ring-blue-600/15"
+                                className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-medium text-slate-950 dark:text-slate-100 placeholder:text-slate-300 dark:placeholder:text-slate-600 placeholder:font-normal rounded-[5px] border border-slate-200/90 dark:border-slate-700 hover:border-slate-300 bg-white dark:bg-slate-950 transition-all duration-150 focus:outline-none focus:border-blue-600 focus:bg-blue-50/15 focus:ring-2 focus:ring-blue-600/15"
                               />
                             </div>
                           )}
+
+                          {/* Optional e-Way Bill Validity Tracking */}
+                          <div className="sm:col-span-3 pt-2 mt-1 border-t border-slate-200/80 dark:border-slate-800">
+                            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                              e-Way Bill Validity Tracking (Optional)
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                                  e-Way Bill Number
+                                </label>
+                                <input
+                                  value={lrForm.ewayBillNumber}
+                                  onChange={(e) =>
+                                    setLrForm({ ...lrForm, ewayBillNumber: e.target.value })
+                                  }
+                                  placeholder="e.g. 341289451203"
+                                  className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                                  e-Way Bill Date
+                                </label>
+                                <input
+                                  type="date"
+                                  value={lrForm.ewayBillDate}
+                                  onChange={(e) =>
+                                    setLrForm({ ...lrForm, ewayBillDate: e.target.value })
+                                  }
+                                  className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                                  Valid Until (Date &amp; Time)
+                                </label>
+                                <input
+                                  type="datetime-local"
+                                  value={lrForm.ewayBillValidUntil}
+                                  onChange={(e) =>
+                                    setLrForm({ ...lrForm, ewayBillValidUntil: e.target.value })
+                                  }
+                                  className="w-full px-2.5 py-1.5 min-h-[32px] text-[13px] font-mono text-slate-950 dark:text-slate-100 rounded-[5px] border border-slate-200/90 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-600/15"
+                                />
+                              </div>
+                            </div>
+                          </div>
                         </div>
                         {attachmentBar}
                       </div>
@@ -2858,9 +2815,25 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                   <div className="space-y-4">
                     <DynamicFieldsGrid
                       config={activeLrFormCfg}
+                      moduleKey="loading"
                       customFields={lrCustomFields}
+                      standardValues={lrForm as unknown as Record<string, unknown>}
                       onCustomFieldChange={(k, v) =>
                         setLrCustomFields((prev) => ({ ...prev, [k]: v }))
+                      }
+                      onStandardFieldChange={(k, v) =>
+                        setLrForm((prev) => ({ ...prev, [k]: v }))
+                      }
+                      onBatchValuesChange={({ standardPatch, customPatch }) => {
+                        if (standardPatch && Object.keys(standardPatch).length > 0) {
+                          setLrForm((prev) => ({ ...prev, ...standardPatch }));
+                        }
+                        if (customPatch && Object.keys(customPatch).length > 0) {
+                          setLrCustomFields((prev) => ({ ...prev, ...customPatch }));
+                        }
+                      }}
+                      onValidationStateChange={({ blockErrors }) =>
+                        setCondBlockErrors(blockErrors)
                       }
                       renderField={({ field, inputClassName, compact, style }) => {
                         switch (field.key) {
@@ -2914,7 +2887,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 compact={compact}
                                 options={consigneeOptions}
                                 value={lrForm.consigneeId}
-                                onChange={(val) => setLrForm((p) => ({ ...p, consigneeId: val }))}
+                                onChange={handleConsigneeSelect}
                                 placeholder={field.placeholder || 'Select Consignee...'}
                                 canQuickAdd={canQuickAddMaster}
                                 onQuickAdd={(q) =>
@@ -3026,8 +2999,8 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 style={style}
                                 className={`${inputClassName} cursor-not-allowed ${
                                   effectiveEditDriver
-                                    ? 'bg-slate-50 text-slate-800 font-medium'
-                                    : 'bg-amber-50 text-amber-800'
+                                    ? 'bg-slate-50 dark:bg-slate-900 text-slate-800 dark:text-slate-200 font-medium'
+                                    : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
                                 }`}
                               />
                             );
@@ -3206,8 +3179,56 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                       }}
                     />
 
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span className="font-mono font-semibold text-slate-700">
+                    {/* Optional e-Way Bill Validity Tracking for Dynamic Grid layouts */}
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        e-Way Bill Validity Tracking (Optional)
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                            e-Way Bill Number
+                          </label>
+                          <input
+                            value={lrForm.ewayBillNumber}
+                            onChange={(e) =>
+                              setLrForm({ ...lrForm, ewayBillNumber: e.target.value })
+                            }
+                            placeholder="e.g. 341289451203"
+                            className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                            e-Way Bill Date
+                          </label>
+                          <input
+                            type="date"
+                            value={lrForm.ewayBillDate}
+                            onChange={(e) =>
+                              setLrForm({ ...lrForm, ewayBillDate: e.target.value })
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                            Valid Until (Date &amp; Time)
+                          </label>
+                          <input
+                            type="datetime-local"
+                            value={lrForm.ewayBillValidUntil}
+                            onChange={(e) =>
+                              setLrForm({ ...lrForm, ewayBillValidUntil: e.target.value })
+                            }
+                            className="w-full px-2.5 py-1.5 text-xs font-mono rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
                         Effective Net: {computedLrNet.toFixed(3)} MT · Freight: {formatINR(computedLrFreight)}
                       </span>
                       {attachmentBar}
@@ -3223,9 +3244,25 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                   <div className="space-y-4">
                     <DynamicFieldsGrid
                       config={activeDieselCfg}
+                      moduleKey="diesel_entry"
                       customFields={dieselCustomFields}
+                      standardValues={dieselForm as unknown as Record<string, unknown>}
                       onCustomFieldChange={(k, v) =>
                         setDieselCustomFields((prev) => ({ ...prev, [k]: v }))
+                      }
+                      onStandardFieldChange={(k, v) =>
+                        setDieselForm((prev) => ({ ...prev, [k]: v }))
+                      }
+                      onBatchValuesChange={({ standardPatch, customPatch }) => {
+                        if (standardPatch && Object.keys(standardPatch).length > 0) {
+                          setDieselForm((prev) => ({ ...prev, ...standardPatch }));
+                        }
+                        if (customPatch && Object.keys(customPatch).length > 0) {
+                          setDieselCustomFields((prev) => ({ ...prev, ...customPatch }));
+                        }
+                      }}
+                      onValidationStateChange={({ blockErrors }) =>
+                        setCondBlockErrors(blockErrors)
                       }
                       renderField={({ field, inputClassName, compact, style }) => {
                         switch (field.key) {
@@ -3249,7 +3286,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 compact={compact}
                                 options={vehicleOptions}
                                 value={dieselForm.vehicleId}
-                                onChange={(val) => setDieselForm({ ...dieselForm, vehicleId: val })}
+                                onChange={handleDieselVehicleSelect}
                                 placeholder="Type 2+ chars to filter vehicle..."
                                 canQuickAdd={canQuickAddMaster}
                                 onQuickAdd={(q) =>
@@ -3268,7 +3305,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 compact={compact}
                                 options={driverOptions}
                                 value={dieselForm.driverId}
-                                onChange={(val) => setDieselForm({ ...dieselForm, driverId: val })}
+                                onChange={handleDieselDriverSelect}
                                 placeholder="Type 2+ chars to filter driver..."
                                 canQuickAdd={canQuickAddMaster}
                                 onQuickAdd={(q) => setQuickAddTarget({ kind: 'driver', searchText: q })}
@@ -3283,7 +3320,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                                 allowCustom
                                 options={pumpOptions}
                                 value={dieselForm.pumpName}
-                                onChange={(val) => setDieselForm({ ...dieselForm, pumpName: val })}
+                                onChange={handleDieselPumpSelect}
                                 placeholder="Type 2+ chars to filter pump..."
                                 canQuickAdd={canQuickAddMaster}
                                 onQuickAdd={(q) => setQuickAddTarget({ kind: 'supplier', searchText: q })}
@@ -3379,9 +3416,35 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                         }
                       }}
                     />
-                    <div className="p-3 rounded-lg bg-orange-50/70 border border-orange-200 flex items-center justify-between text-xs">
-                      <span className="text-orange-900 font-medium">Total Fuel Amount</span>
-                      <span className="font-mono font-bold text-orange-950 text-sm">
+                    {/* Optional Link to LR / Trip */}
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Link to LR / Trip (Optional — for Trip Settlement &amp; Profitability)
+                      </label>
+                      <select
+                        value={dieselForm.lrId}
+                        onChange={(e) => setDieselForm({ ...dieselForm, lrId: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="">— Not linked to a specific LR —</option>
+                        {lrs
+                          .filter(
+                            (l) =>
+                              !dieselForm.vehicleId ||
+                              String(l.vehicleId) === dieselForm.vehicleId ||
+                              String(l.id) === dieselForm.lrId
+                          )
+                          .slice(0, 100)
+                          .map((l) => (
+                            <option key={l.id} value={String(l.id)}>
+                              LR #{l.lrNumber} · {l.lrDate} · {l.loadingStation} → {l.destinationStation} ({vehicleMap.get(l.vehicleId) || ''})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div className="p-3 rounded-lg bg-orange-50/70 dark:bg-orange-950/35 border border-orange-200 dark:border-orange-900/60 flex items-center justify-between text-xs">
+                      <span className="text-orange-900 dark:text-orange-200 font-medium">Total Fuel Amount</span>
+                      <span className="font-mono font-bold text-orange-950 dark:text-orange-300 text-sm">
                         {formatINR(
                           Number(dieselForm.quantityLitres || 0) *
                             Number(dieselForm.ratePerLitre || 0)
@@ -3396,11 +3459,28 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                     ? expenseFormTemplate.editConfig
                     : expenseFormTemplate.entryConfig;
                 return (
+                  <>
                   <DynamicFieldsGrid
                     config={activeExpCfg}
+                    moduleKey="vehicle_expense"
                     customFields={expCustomFields}
+                    standardValues={expForm as unknown as Record<string, unknown>}
                     onCustomFieldChange={(k, v) =>
                       setExpCustomFields((prev) => ({ ...prev, [k]: v }))
+                    }
+                    onStandardFieldChange={(k, v) =>
+                      setExpForm((prev) => ({ ...prev, [k]: v }))
+                    }
+                    onBatchValuesChange={({ standardPatch, customPatch }) => {
+                      if (standardPatch && Object.keys(standardPatch).length > 0) {
+                        setExpForm((prev) => ({ ...prev, ...standardPatch }));
+                      }
+                      if (customPatch && Object.keys(customPatch).length > 0) {
+                        setExpCustomFields((prev) => ({ ...prev, ...customPatch }));
+                      }
+                    }}
+                    onValidationStateChange={({ blockErrors }) =>
+                      setCondBlockErrors(blockErrors)
                     }
                     renderField={({ field, inputClassName, compact, style }) => {
                       switch (field.key) {
@@ -3424,7 +3504,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                               compact={compact}
                               options={vehicleOptions}
                               value={expForm.vehicleId}
-                              onChange={(val) => setExpForm({ ...expForm, vehicleId: val })}
+                              onChange={handleExpVehicleSelect}
                               placeholder="Type 2+ chars to filter vehicle..."
                               canQuickAdd={canQuickAddMaster}
                               onQuickAdd={(q) =>
@@ -3526,14 +3606,41 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                       }
                     }}
                   />
+                    {/* Optional Link to LR / Trip */}
+                    <div className="mt-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3">
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Link to LR / Trip (Optional — for Trip Settlement &amp; Profitability)
+                      </label>
+                      <select
+                        value={expForm.lrId}
+                        onChange={(e) => setExpForm({ ...expForm, lrId: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="">— Not linked to a specific LR —</option>
+                        {lrs
+                          .filter(
+                            (l) =>
+                              !expForm.vehicleId ||
+                              String(l.vehicleId) === expForm.vehicleId ||
+                              String(l.id) === expForm.lrId
+                          )
+                          .slice(0, 100)
+                          .map((l) => (
+                            <option key={l.id} value={String(l.id)}>
+                              LR #{l.lrNumber} · {l.lrDate} · {l.loadingStation} → {l.destinationStation} ({vehicleMap.get(l.vehicleId) || ''})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  </>
                 );
               })()}
 
               <div
                 className={
                   tab === 'lrs'
-                    ? 'pt-3.5 mt-4 -mx-4 sm:-mx-6 -mb-4 sm:-mb-6 px-4 sm:px-6 pb-4 bg-white border-t border-slate-200/90 flex justify-end gap-2'
-                    : 'pt-4 border-t border-slate-200 flex justify-end gap-2'
+                    ? 'pt-3.5 mt-4 -mx-4 sm:-mx-6 -mb-4 sm:-mb-6 px-4 sm:px-6 pb-4 bg-white dark:bg-slate-900 border-t border-slate-200/90 dark:border-slate-800 flex justify-end gap-2'
+                    : 'pt-4 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2'
                 }
               >
                 <button
@@ -3542,11 +3649,11 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                     setDrawerOpen(false);
                     setEditingId(null);
                   }}
-                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                 >
                   Cancel
                 </button>
-                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer shadow-xs">
+                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white cursor-pointer shadow-xs">
                   {saving ? 'Saving...' : editingId ? 'Save Changes' : 'Save Entry'}
                 </button>
               </div>
@@ -3557,27 +3664,43 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
 
       {/* Unloading Modal (Dynamic from unloadingFormTemplate) */}
       {unloadModalLr && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div className="w-full max-w-2xl rounded-xl bg-white border border-slate-200 p-6 shadow-xl max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 dark:bg-slate-950/80 p-4">
+          <div className="w-full max-w-2xl rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
               <div>
-                <h3 className="font-display text-base font-bold text-slate-900">
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
                   Record Unloading — {unloadModalLr.lrNumber}
                 </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Loaded Net Weight: <strong className="font-mono text-slate-900">{unloadModalLr.netWeight} MT</strong> · Layout: {unloadingFormTemplate.name}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Loaded Net Weight: <strong className="font-mono text-slate-900 dark:text-slate-100">{unloadModalLr.netWeight} MT</strong> · Layout: {unloadingFormTemplate.name}
                 </p>
               </div>
-              <button type="button" onClick={() => setUnloadModalLr(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+              <button type="button" onClick={() => setUnloadModalLr(null)} className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <form onSubmit={handleRecordUnloading} className="mt-4 space-y-4">
               <DynamicFieldsGrid
                 config={unloadingFormTemplate.entryConfig}
+                moduleKey="unloading"
                 customFields={unloadCustomFields}
+                standardValues={unloadForm as unknown as Record<string, unknown>}
                 onCustomFieldChange={(k, v) =>
                   setUnloadCustomFields((prev) => ({ ...prev, [k]: v }))
+                }
+                onStandardFieldChange={(k, v) =>
+                  setUnloadForm((prev) => ({ ...prev, [k]: v }))
+                }
+                onBatchValuesChange={({ standardPatch, customPatch }) => {
+                  if (standardPatch && Object.keys(standardPatch).length > 0) {
+                    setUnloadForm((prev) => ({ ...prev, ...standardPatch }));
+                  }
+                  if (customPatch && Object.keys(customPatch).length > 0) {
+                    setUnloadCustomFields((prev) => ({ ...prev, ...customPatch }));
+                  }
+                }}
+                onValidationStateChange={({ blockErrors }) =>
+                  setUnloadCondBlockErrors(blockErrors)
                 }
                 renderField={({ field, inputClassName, style }) => {
                   switch (field.key) {
@@ -3673,9 +3796,109 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                   }
                 }}
               />
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
-                <button type="button" onClick={() => setUnloadModalLr(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">Cancel</button>
-                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
+              {(() => {
+                const loadedNet = Number(unloadModalLr.netWeight || 0);
+                const explicitNet = Number(unloadForm.unloadingNetWeight || 0);
+                const computedNet =
+                  explicitNet > 0
+                    ? explicitNet
+                    : Math.max(
+                        0,
+                        Number(unloadForm.grossWeight || 0) - Number(unloadForm.tareWeight || 0)
+                      );
+                const shortageQty = computedNet > 0 ? Math.max(0, loadedNet - computedNet) : 0;
+                const matchedRule = matchShortageToleranceRule(shortageRules, {
+                  customerId: unloadModalLr.customerId,
+                  fromStation: unloadModalLr.loadingStation,
+                  toStation: unloadModalLr.destinationStation,
+                  productName: unloadModalLr.productName,
+                  asOfDate: unloadForm.unloadingDate || unloadModalLr.lrDate,
+                });
+                const evalRes = matchedRule
+                  ? evaluateShortageAgainstRule(matchedRule, loadedNet, shortageQty)
+                  : null;
+                return (
+                  <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="font-semibold text-slate-800 dark:text-slate-100">
+                        Shortage Tolerance &amp; Excess Recovery Preview
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        Loaded: <strong>{loadedNet.toFixed(3)} MT</strong> · Unloaded:{' '}
+                        <strong>{computedNet.toFixed(3)} MT</strong> · Shortage:{' '}
+                        <strong className={shortageQty > 0 ? 'text-amber-700 dark:text-amber-400' : 'text-emerald-700 dark:text-emerald-400'}>
+                          {shortageQty.toFixed(3)} MT
+                        </strong>
+                      </div>
+                    </div>
+                    {evalRes ? (
+                      <>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                          Matched Rule:{' '}
+                          <span className="font-medium text-slate-900 dark:text-slate-100">
+                            {evalRes.rule.partyName || 'All Parties'} · {evalRes.rule.fromStation} &rarr;{' '}
+                            {evalRes.rule.toStation} ({evalRes.rule.productName})
+                          </span>{' '}
+                          · WEF <span className="font-mono">{evalRes.rule.effectiveFrom}</span> · Basis:{' '}
+                          <span className="font-medium">
+                            {evalRes.rule.toleranceType === 'percentage' ? 'Percentage (%)' : 'Quantity (MT)'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          {(
+                            [
+                              { label: 'Party', data: evalRes.party, tone: 'text-blue-800 dark:text-blue-400' },
+                              { label: 'Transporter', data: evalRes.transporter, tone: 'text-amber-800 dark:text-amber-400' },
+                              { label: 'Driver', data: evalRes.driver, tone: 'text-emerald-800 dark:text-emerald-400' },
+                            ] as const
+                          ).map((side) => (
+                            <div
+                              key={side.label}
+                              className="rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5 text-[11px] space-y-1"
+                            >
+                              <div className={`font-bold uppercase tracking-wider ${side.tone}`}>
+                                {side.label}
+                              </div>
+                              <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                                <span>Allowed:</span>
+                                <span className="font-mono">{side.data.allowedQtyMt.toFixed(3)} MT</span>
+                              </div>
+                              <div className="flex justify-between text-slate-700 dark:text-slate-300">
+                                <span>Excess:</span>
+                                <span
+                                  className={`font-mono font-semibold ${
+                                    side.data.excessQtyMt > 0 ? 'text-red-700 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'
+                                  }`}
+                                >
+                                  {side.data.excessQtyMt.toFixed(3)} MT
+                                </span>
+                              </div>
+                              <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                                <span>Rate / Amt:</span>
+                                <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                  {formatINR(side.data.amount)}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        No active Shortage Tolerance rule configured for{' '}
+                        <span className="font-medium text-slate-700 dark:text-slate-300">
+                          {unloadModalLr.loadingStation} &rarr; {unloadModalLr.destinationStation} (
+                          {unloadModalLr.productName})
+                        </span>
+                        . You can configure one under Other Masters &rarr; Shortage Tolerance Master.
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button type="button" onClick={() => setUnloadModalLr(null)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">Cancel</button>
+                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white cursor-pointer">
                   {saving ? 'Saving...' : 'Complete Unloading'}
                 </button>
               </div>
@@ -3746,7 +3969,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           onClick={() => setSelectedPrintLr(null)}
         >
           <div
-            className="bg-white border border-slate-300 rounded-xl max-w-4xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none print:max-w-none"
+            className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl max-w-4xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none print:max-w-none"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Top Toolbar (No-Print) */}
@@ -3856,7 +4079,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
               </div>
             </div>
 
-            <div className="p-4 sm:p-5 bg-slate-50 print:bg-white print:p-0">
+            <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 print:bg-white print:p-0">
               <DynamicPrintDocument
                 printConfig={effectiveLrTemplate.printConfig}
                 company={erp?.activeCompany}
@@ -3949,7 +4172,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           onClick={() => setSelectedPrintUnloadLr(null)}
         >
           <div
-            className="bg-white border border-slate-300 rounded-xl max-w-4xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none print:max-w-none"
+            className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl max-w-4xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none print:max-w-none"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between gap-3 no-print">
@@ -4010,7 +4233,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                 </button>
               </div>
             </div>
-            <div className="p-4 sm:p-5 bg-slate-50 print:bg-white print:p-0">
+            <div className="p-4 sm:p-5 bg-slate-100 dark:bg-slate-950 print:bg-white print:p-0">
               <DynamicPrintDocument
                 printConfig={unloadingFormTemplate.printConfig}
                 company={erp?.activeCompany}
@@ -4044,7 +4267,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto print:static print:bg-white print:p-0 print:block"
           onClick={() => setSelectedPrintDiesel(null)}
         >
-          <div className="bg-white border border-slate-300 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none" onClick={(e) => e.stopPropagation()}>
+          <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none" onClick={(e) => e.stopPropagation()}>
             <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between gap-3 no-print">
               <span className="font-semibold text-sm">Diesel Slip Print — {selectedPrintDiesel.invoiceNumber || `#${selectedPrintDiesel.id}`}</span>
               <div className="flex items-center gap-2">
@@ -4085,7 +4308,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                 <button type="button" onClick={() => setSelectedPrintDiesel(null)} className="p-1 text-slate-400 hover:text-white cursor-pointer"><X className="w-4 h-4" /></button>
               </div>
             </div>
-            <div className="p-4 bg-slate-50 print:bg-white print:p-0">
+            <div className="p-4 bg-slate-100 dark:bg-slate-950 print:bg-white print:p-0">
               <DynamicPrintDocument
                 printConfig={dieselFormTemplate.printConfig}
                 company={erp?.activeCompany}
@@ -4115,7 +4338,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
           className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto print:static print:bg-white print:p-0 print:block"
           onClick={() => setSelectedPrintExpense(null)}
         >
-          <div className="bg-white border border-slate-300 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none" onClick={(e) => e.stopPropagation()}>
+          <div className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs print:border-0 print:rounded-none print:shadow-none" onClick={(e) => e.stopPropagation()}>
             <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between gap-3 no-print">
               <span className="font-semibold text-sm">Expense Voucher Print — {selectedPrintExpense.category}</span>
               <div className="flex items-center gap-2">
@@ -4155,7 +4378,7 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
                 <button type="button" onClick={() => setSelectedPrintExpense(null)} className="p-1 text-slate-400 hover:text-white cursor-pointer"><X className="w-4 h-4" /></button>
               </div>
             </div>
-            <div className="p-4 bg-slate-50 print:bg-white print:p-0">
+            <div className="p-4 bg-slate-100 dark:bg-slate-950 print:bg-white print:p-0">
               <DynamicPrintDocument
                 printConfig={expenseFormTemplate.printConfig}
                 company={erp?.activeCompany}
@@ -4176,6 +4399,19 @@ export function OperationsView({ initialTab = 'lrs', targetEdit, onTargetHandled
             </div>
           </div>
         </div>
+      )}
+      {/* Step 4B: Batch Multi-Page LR Print / PDF & Printable Barcode/QR Sheet Modal */}
+      {batchPrintModal && (
+        <LrBatchPrintAndQrModal
+          mode={batchPrintModal.mode}
+          selectedLrs={batchPrintModal.rows}
+          company={erp?.activeCompany}
+          logoUrl={branding.logoUrl}
+          signatureUrl={branding.signatureUrl}
+          printConfig={effectiveLrTemplate.printConfig}
+          templateName={effectiveLrTemplate.printConfig.documentTitle || effectiveLrTemplate.templateKey}
+          onClose={() => setBatchPrintModal(null)}
+        />
       )}
     </>
   );

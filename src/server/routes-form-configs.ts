@@ -2,7 +2,23 @@ import { Router } from 'express';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.ts';
-import { formConfigs } from '../db/schema.ts';
+import {
+  accounts,
+  consignorsConsignees,
+  customers,
+  dieselEntries,
+  documents,
+  drivers,
+  formConfigs,
+  freightRates,
+  lrs,
+  purchaseBills,
+  referenceMasters,
+  suppliers,
+  vehicleExpenses,
+  vehicles,
+  vouchers,
+} from '../db/schema.ts';
 import { logAudit } from '../db/erp-repo.ts';
 import { AuthRequest, requirePermission } from '../middleware/auth.ts';
 import {
@@ -23,6 +39,15 @@ import {
   mergeMissingSystemFields,
   validateProtectedFormTemplate,
 } from '../shared/form-presets.ts';
+import {
+  builtinEntryLayoutSchema as entryLayoutSchema,
+  builtinListLayoutSchema as listLayoutSchema,
+  builtinPrintLayoutSchema as printLayoutSchema,
+} from './builtin-schema.ts';
+import {
+  getLookupOptionsForSource,
+  getLookupSourcesForCompany,
+} from './custom-module-service.ts';
 
 export const formConfigRouter = Router();
 
@@ -31,129 +56,6 @@ const VALID_MODULE_KEYS = new Set<string>(ERP_FORM_MODULES.map((m) => m.key));
 function isValidModuleKey(val: string): val is ErpFormModuleKey {
   return VALID_MODULE_KEYS.has(val);
 }
-
-const formSectionSchema = z.object({
-  id: z.string().trim().min(1).max(60),
-  title: z.string().trim().min(1).max(140),
-  order: z.coerce.number().int().min(0),
-  columns: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
-  spacing: z.enum(['compact', 'normal', 'relaxed']),
-  visible: z.boolean(),
-});
-
-const formFieldSchema = z.object({
-  key: z.string().trim().min(1).max(80),
-  label: z.string().trim().min(1).max(120),
-  defaultLabel: z.string().trim().min(1).max(120),
-  fieldType: z.enum([
-    'text',
-    'number',
-    'date',
-    'select',
-    'searchable_select',
-    'textarea',
-    'readonly',
-  ]),
-  sectionId: z.string().trim().min(1).max(60),
-  order: z.coerce.number().int().min(0),
-  colSpan: z.union([
-    z.literal(2),
-    z.literal(3),
-    z.literal(4),
-    z.literal(6),
-    z.literal(8),
-    z.literal(9),
-    z.literal(12),
-  ]),
-  minHeightPx: z.coerce.number().int().min(28).max(320).optional(),
-  align: z.enum(['left', 'center', 'right']),
-  visible: z.boolean(),
-  required: z.boolean(),
-  readOnly: z.boolean().optional(),
-  lockedVisible: z.boolean().optional(),
-  lockedRequired: z.boolean().optional(),
-  placeholder: z.string().max(180).optional(),
-  options: z.array(z.string().max(100)).optional(),
-  isCustom: z.boolean().optional(),
-});
-
-const entryLayoutSchema = z.object({
-  formStyleVariant: z.enum(['physical_lr', 'sectioned_modal', 'legacy_matrix', 'standard']),
-  sections: z.array(formSectionSchema).min(1),
-  fields: z.array(formFieldSchema).min(1),
-});
-
-const printSectionSchema = z.object({
-  id: z.string().trim().min(1).max(60),
-  title: z.string().trim().min(1).max(140),
-  order: z.coerce.number().int().min(0),
-  columns: z.union([z.literal(1), z.literal(2), z.literal(3)]),
-  visible: z.boolean(),
-});
-
-const printFieldSchema = z.object({
-  key: z.string().trim().min(1).max(80),
-  label: z.string().trim().min(1).max(120),
-  sectionId: z.string().trim().min(1).max(60),
-  order: z.coerce.number().int().min(0),
-  colSpan: z.union([
-    z.literal(3),
-    z.literal(4),
-    z.literal(6),
-    z.literal(8),
-    z.literal(12),
-  ]),
-  align: z.enum(['left', 'center', 'right']),
-  visible: z.boolean(),
-  bold: z.boolean().optional(),
-  lockedVisible: z.boolean().optional(),
-  isCustom: z.boolean().optional(),
-});
-
-const printLayoutSchema = z.object({
-  variant: z.enum(['physical_lr', 'sectioned_docket', 'legacy_compact', 'custom']),
-  paperSize: z.enum(['A4', 'A5', 'custom']),
-  customWidthMm: z.coerce.number().min(80).max(450),
-  customHeightMm: z.coerce.number().min(80).max(650),
-  orientation: z.enum(['portrait', 'landscape']),
-  marginsMm: z.object({
-    top: z.coerce.number().min(0).max(50),
-    right: z.coerce.number().min(0).max(50),
-    bottom: z.coerce.number().min(0).max(50),
-    left: z.coerce.number().min(0).max(50),
-  }),
-  paddingPx: z.coerce.number().min(4).max(48),
-  fontSizePt: z.coerce.number().min(7).max(16),
-  fontFamily: z.enum(['sans', 'serif', 'mono']),
-  borderStyle: z.enum(['solid', 'dashed', 'none']),
-  borderWidthPx: z.union([z.literal(1), z.literal(2)]),
-  borderColor: z.string().trim().min(3).max(30),
-  accentColor: z.string().trim().min(3).max(30),
-  showLogo: z.boolean(),
-  showSignature: z.boolean(),
-  showReceiverSign: z.boolean(),
-  showJurisdictionHeader: z.boolean(),
-  documentTitle: z.string().trim().max(160),
-  headerSubtitle: z.string().trim().max(200),
-  footerNote: z.string().max(1000),
-  sections: z.array(printSectionSchema),
-  fields: z.array(printFieldSchema),
-});
-
-const listColumnSchema = z.object({
-  key: z.string().trim().min(1).max(80),
-  label: z.string().trim().min(1).max(120),
-  defaultLabel: z.string().trim().min(1).max(120),
-  visible: z.boolean(),
-  order: z.coerce.number().int().min(0),
-  align: z.enum(['left', 'center', 'right']).optional(),
-  lockedVisible: z.boolean().optional(),
-  isCustom: z.boolean().optional(),
-});
-
-const listLayoutSchema = z.object({
-  columns: z.array(listColumnSchema).min(1),
-});
 
 function formatTemplateRow(row: typeof formConfigs.$inferSelect): FormLayoutTemplate {
   const modKey = isValidModuleKey(row.moduleKey) ? row.moduleKey : 'loading';
@@ -286,6 +188,859 @@ formConfigRouter.get('/active', async (req: AuthRequest, res) => {
   } catch (error) {
     console.error('[FormConfig API] GET /active error:', error);
     res.status(500).json({ error: 'Failed to load active form layouts' });
+  }
+});
+
+// ==================== RUNTIME LOOKUP SOURCES & OPTIONS FOR CUSTOM FIELDS ====================
+formConfigRouter.get('/lookup-sources', async (req: AuthRequest, res) => {
+  try {
+    const sources = await getLookupSourcesForCompany(req.companyId!);
+    res.json(sources);
+  } catch (error) {
+    console.error('[FormConfig API] GET /lookup-sources error:', error);
+    res.status(500).json({ error: 'Failed to load lookup sources' });
+  }
+});
+
+formConfigRouter.get('/lookup-options/:sourceKey', async (req: AuthRequest, res) => {
+  try {
+    const sourceKey = decodeURIComponent(String(req.params.sourceKey || '')).trim();
+    const displayField =
+      typeof req.query.displayField === 'string' ? req.query.displayField.trim() : undefined;
+    if (!sourceKey) {
+      return res.status(400).json({ error: 'Lookup source key is required' });
+    }
+    const options = await getLookupOptionsForSource(req.companyId!, sourceKey, displayField);
+    res.json(options);
+  } catch (error) {
+    console.error('[FormConfig API] GET /lookup-options error:', error);
+    res.status(500).json({ error: 'Failed to load lookup options' });
+  }
+});
+
+// ==================== SMART AUTO-FETCH RESOLVER (MASTER + RECENT TRANSACTIONS) ====================
+const AUTO_FETCH_SOURCES = new Set([
+  'vehicles',
+  'drivers',
+  'customers',
+  'consignors_consignees',
+  'suppliers',
+  'lrs',
+  'most_recent_lr_by_vehicle',
+  'most_recent_lr_by_driver',
+  'most_recent_lr_by_customer',
+  'most_recent_lr_by_consignor',
+  'most_recent_lr_by_consignee',
+  'most_recent_diesel_by_vehicle',
+]);
+
+async function enrichLrRecord(cid: number, lrRow: typeof lrs.$inferSelect) {
+  const [vehRow, drvRow, custRow, consrRow, conseRow] = await Promise.all([
+    lrRow.vehicleId
+      ? db
+          .select({ registrationNumber: vehicles.registrationNumber })
+          .from(vehicles)
+          .where(and(eq(vehicles.id, lrRow.vehicleId), eq(vehicles.companyId, cid)))
+          .limit(1)
+      : Promise.resolve([]),
+    lrRow.driverId
+      ? db
+          .select({ fullName: drivers.fullName, mobile: drivers.mobile })
+          .from(drivers)
+          .where(and(eq(drivers.id, lrRow.driverId), eq(drivers.companyId, cid)))
+          .limit(1)
+      : Promise.resolve([]),
+    lrRow.customerId
+      ? db
+          .select({ customerName: customers.customerName, gstin: customers.gstin })
+          .from(customers)
+          .where(and(eq(customers.id, lrRow.customerId), eq(customers.companyId, cid)))
+          .limit(1)
+      : Promise.resolve([]),
+    lrRow.consignorId
+      ? db
+          .select({ name: consignorsConsignees.name })
+          .from(consignorsConsignees)
+          .where(and(eq(consignorsConsignees.id, lrRow.consignorId), eq(consignorsConsignees.companyId, cid)))
+          .limit(1)
+      : Promise.resolve([]),
+    lrRow.consigneeId
+      ? db
+          .select({ name: consignorsConsignees.name })
+          .from(consignorsConsignees)
+          .where(and(eq(consignorsConsignees.id, lrRow.consigneeId), eq(consignorsConsignees.companyId, cid)))
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+
+  const route =
+    lrRow.loadingStation && lrRow.destinationStation
+      ? `${lrRow.loadingStation} → ${lrRow.destinationStation}`
+      : lrRow.loadingStation || lrRow.destinationStation || '';
+
+  return {
+    id: lrRow.id,
+    lrNumber: lrRow.lrNumber,
+    lrDate: lrRow.lrDate,
+    loadingStation: lrRow.loadingStation,
+    destinationStation: lrRow.destinationStation,
+    route,
+    productName: lrRow.productName,
+    vehicleId: lrRow.vehicleId,
+    vehicleNumber: vehRow[0]?.registrationNumber || '',
+    driverId: lrRow.driverId,
+    driverName: drvRow[0]?.fullName || '',
+    driverMobile: drvRow[0]?.mobile || '',
+    customerId: lrRow.customerId,
+    customerName: custRow[0]?.customerName || '',
+    customerGstin: custRow[0]?.gstin || '',
+    consignorId: lrRow.consignorId,
+    consignorName: consrRow[0]?.name || '',
+    consigneeId: lrRow.consigneeId,
+    consigneeName: conseRow[0]?.name || '',
+    grossWeight: lrRow.grossWeight,
+    tareWeight: lrRow.tareWeight,
+    netWeight: lrRow.netWeight,
+    freightRate: lrRow.freightRate,
+    totalFreight: lrRow.totalFreight,
+    poNumber: lrRow.poNumber || '',
+    freightOrderNumber: lrRow.freightOrderNumber || '',
+    gatePassNumber: lrRow.gatePassNumber || '',
+    unloadingStatus: lrRow.unloadingStatus,
+    billingStatus: lrRow.billingStatus,
+    podStatus: lrRow.podStatus,
+    remarks: lrRow.remarks || '',
+    customFields: (lrRow.customFields as Record<string, unknown>) || {},
+  };
+}
+
+formConfigRouter.get('/resolve-autofetch', async (req: AuthRequest, res) => {
+  try {
+    const cid = req.companyId!;
+    const source = typeof req.query.source === 'string' ? req.query.source.trim() : '';
+    const rawValue = typeof req.query.value === 'string' ? req.query.value.trim() : '';
+
+    if (!source || !AUTO_FETCH_SOURCES.has(source)) {
+      return res.status(400).json({ error: 'Unsupported auto-fetch source' });
+    }
+    if (!rawValue) {
+      return res.json({ found: false, record: null });
+    }
+
+    const numericId = Number(rawValue);
+    const hasValidId = Number.isInteger(numericId) && numericId > 0;
+
+    if (source === 'most_recent_lr_by_vehicle') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [row] = await db
+        .select()
+        .from(lrs)
+        .where(and(eq(lrs.companyId, cid), eq(lrs.vehicleId, numericId)))
+        .orderBy(desc(lrs.lrDate), desc(lrs.id))
+        .limit(1);
+      if (!row) return res.json({ found: false, record: null });
+      const record = await enrichLrRecord(cid, row);
+      return res.json({ found: true, sourceLabel: 'Most Recent LR', record });
+    }
+
+    if (source === 'most_recent_lr_by_driver') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [row] = await db
+        .select()
+        .from(lrs)
+        .where(and(eq(lrs.companyId, cid), eq(lrs.driverId, numericId)))
+        .orderBy(desc(lrs.lrDate), desc(lrs.id))
+        .limit(1);
+      if (!row) return res.json({ found: false, record: null });
+      const record = await enrichLrRecord(cid, row);
+      return res.json({ found: true, sourceLabel: 'Most Recent LR', record });
+    }
+
+    if (source === 'most_recent_lr_by_customer') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [row] = await db
+        .select()
+        .from(lrs)
+        .where(and(eq(lrs.companyId, cid), eq(lrs.customerId, numericId)))
+        .orderBy(desc(lrs.lrDate), desc(lrs.id))
+        .limit(1);
+      if (!row) return res.json({ found: false, record: null });
+      const record = await enrichLrRecord(cid, row);
+      return res.json({ found: true, sourceLabel: 'Most Recent LR', record });
+    }
+
+    if (source === 'most_recent_lr_by_consignor') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [row] = await db
+        .select()
+        .from(lrs)
+        .where(and(eq(lrs.companyId, cid), eq(lrs.consignorId, numericId)))
+        .orderBy(desc(lrs.lrDate), desc(lrs.id))
+        .limit(1);
+      if (!row) return res.json({ found: false, record: null });
+      const record = await enrichLrRecord(cid, row);
+      return res.json({ found: true, sourceLabel: 'Most Recent LR', record });
+    }
+
+    if (source === 'most_recent_lr_by_consignee') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [row] = await db
+        .select()
+        .from(lrs)
+        .where(and(eq(lrs.companyId, cid), eq(lrs.consigneeId, numericId)))
+        .orderBy(desc(lrs.lrDate), desc(lrs.id))
+        .limit(1);
+      if (!row) return res.json({ found: false, record: null });
+      const record = await enrichLrRecord(cid, row);
+      return res.json({ found: true, sourceLabel: 'Most Recent LR', record });
+    }
+
+    if (source === 'most_recent_diesel_by_vehicle') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [row] = await db
+        .select()
+        .from(dieselEntries)
+        .where(and(eq(dieselEntries.companyId, cid), eq(dieselEntries.vehicleId, numericId)))
+        .orderBy(desc(dieselEntries.entryDate), desc(dieselEntries.id))
+        .limit(1);
+      if (!row) return res.json({ found: false, record: null });
+      return res.json({
+        found: true,
+        sourceLabel: 'Most Recent Diesel Entry',
+        record: {
+          id: row.id,
+          entryDate: row.entryDate,
+          pumpName: row.pumpName,
+          quantityLitres: row.quantityLitres,
+          ratePerLitre: row.ratePerLitre,
+          totalAmount: row.totalAmount,
+          odometerReading: row.odometerReading ?? '',
+          invoiceNumber: row.invoiceNumber || '',
+          paymentMode: row.paymentMode,
+          remarks: row.remarks || '',
+          customFields: (row.customFields as Record<string, unknown>) || {},
+        },
+      });
+    }
+
+    if (source === 'vehicles') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [veh] = await db
+        .select()
+        .from(vehicles)
+        .where(and(eq(vehicles.companyId, cid), eq(vehicles.id, numericId)))
+        .limit(1);
+      if (!veh) return res.json({ found: false, record: null });
+
+      const [assignedDrvRows, latestLrRows] = await Promise.all([
+        db
+          .select({
+            id: drivers.id,
+            fullName: drivers.fullName,
+            mobile: drivers.mobile,
+            licenceNumber: drivers.licenceNumber,
+          })
+          .from(drivers)
+          .where(and(eq(drivers.companyId, cid), eq(drivers.assignedVehicleId, veh.id)))
+          .limit(1),
+        db
+          .select({
+            lrNumber: lrs.lrNumber,
+            loadingStation: lrs.loadingStation,
+            destinationStation: lrs.destinationStation,
+            productName: lrs.productName,
+          })
+          .from(lrs)
+          .where(and(eq(lrs.companyId, cid), eq(lrs.vehicleId, veh.id)))
+          .orderBy(desc(lrs.lrDate), desc(lrs.id))
+          .limit(1),
+      ]);
+
+      const drv = assignedDrvRows[0];
+      const latestLr = latestLrRows[0];
+      return res.json({
+        found: true,
+        sourceLabel: 'Vehicle Master',
+        record: {
+          ...veh,
+          assignedDriverId: drv ? String(drv.id) : '',
+          assignedDriverName: drv?.fullName || '',
+          assignedDriverMobile: drv?.mobile || '',
+          assignedDriverLicence: drv?.licenceNumber || '',
+          latestLrNumber: latestLr?.lrNumber || '',
+          latestLrRoute: latestLr
+            ? `${latestLr.loadingStation} → ${latestLr.destinationStation}`
+            : '',
+          latestLrProduct: latestLr?.productName || '',
+        },
+      });
+    }
+
+    if (source === 'drivers') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [drv] = await db
+        .select()
+        .from(drivers)
+        .where(and(eq(drivers.companyId, cid), eq(drivers.id, numericId)))
+        .limit(1);
+      if (!drv) return res.json({ found: false, record: null });
+      let assignedVehicleNumber = '';
+      if (drv.assignedVehicleId) {
+        const [veh] = await db
+          .select({ registrationNumber: vehicles.registrationNumber })
+          .from(vehicles)
+          .where(and(eq(vehicles.companyId, cid), eq(vehicles.id, drv.assignedVehicleId)))
+          .limit(1);
+        assignedVehicleNumber = veh?.registrationNumber || '';
+      }
+      return res.json({
+        found: true,
+        sourceLabel: 'Driver Master',
+        record: { ...drv, assignedVehicleNumber },
+      });
+    }
+
+    if (source === 'customers') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [cust] = await db
+        .select()
+        .from(customers)
+        .where(and(eq(customers.companyId, cid), eq(customers.id, numericId)))
+        .limit(1);
+      if (!cust) return res.json({ found: false, record: null });
+      return res.json({ found: true, sourceLabel: 'Customer Master', record: cust });
+    }
+
+    if (source === 'consignors_consignees') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [party] = await db
+        .select()
+        .from(consignorsConsignees)
+        .where(and(eq(consignorsConsignees.companyId, cid), eq(consignorsConsignees.id, numericId)))
+        .limit(1);
+      if (!party) return res.json({ found: false, record: null });
+      let linkedCustomerName = '';
+      let linkedCustomerGstin = '';
+      if (party.linkedCustomerId) {
+        const [cust] = await db
+          .select({ customerName: customers.customerName, gstin: customers.gstin })
+          .from(customers)
+          .where(and(eq(customers.companyId, cid), eq(customers.id, party.linkedCustomerId)))
+          .limit(1);
+        linkedCustomerName = cust?.customerName || '';
+        linkedCustomerGstin = cust?.gstin || '';
+      }
+      return res.json({
+        found: true,
+        sourceLabel: 'Party Master',
+        record: { ...party, linkedCustomerName, linkedCustomerGstin },
+      });
+    }
+
+    if (source === 'suppliers') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [sup] = await db
+        .select()
+        .from(suppliers)
+        .where(and(eq(suppliers.companyId, cid), eq(suppliers.id, numericId)))
+        .limit(1);
+      if (!sup) return res.json({ found: false, record: null });
+      return res.json({ found: true, sourceLabel: 'Supplier Master', record: sup });
+    }
+
+    if (source === 'lrs') {
+      if (!hasValidId) return res.json({ found: false, record: null });
+      const [lrRow] = await db
+        .select()
+        .from(lrs)
+        .where(and(eq(lrs.companyId, cid), eq(lrs.id, numericId)))
+        .limit(1);
+      if (!lrRow) return res.json({ found: false, record: null });
+      const record = await enrichLrRecord(cid, lrRow);
+      return res.json({ found: true, sourceLabel: 'LR Entry', record });
+    }
+
+    return res.json({ found: false, record: null });
+  } catch (error) {
+    console.error('[FormConfig API] GET /resolve-autofetch error:', error);
+    res.status(500).json({ error: 'Failed to resolve auto-fetch value' });
+  }
+});
+
+// ==================== BUILT-IN CUSTOM FIELD ATTACHMENT UPLOAD / DOWNLOAD ====================
+const builtinAttachmentUploadSchema = z.object({
+  fileName: z.string().trim().min(1).max(180),
+  mimeType: z.string().trim().min(3).max(120),
+  dataBase64: z.string().min(4),
+  moduleKey: z.string().trim().max(80).optional(),
+});
+
+formConfigRouter.post('/attachments', async (req: AuthRequest, res) => {
+  try {
+    const cid = req.companyId!;
+    const data = builtinAttachmentUploadSchema.parse(req.body);
+    const base64Body = data.dataBase64.includes(',')
+      ? data.dataBase64.split(',').pop() || ''
+      : data.dataBase64;
+    const sizeBytes = Buffer.byteLength(base64Body, 'base64');
+    if (sizeBytes > 4 * 1024 * 1024) {
+      return res.status(400).json({ error: 'Attachment file exceeds 4 MB limit.' });
+    }
+    const [doc] = await db
+      .insert(documents)
+      .values({
+        companyId: cid,
+        entityType: 'builtin_custom_field',
+        entityId: data.moduleKey || 'custom_field',
+        docCategory: 'CustomFieldAttachment',
+        fileName: data.fileName,
+        mimeType: data.mimeType,
+        sizeBytes,
+        dataBase64: data.dataBase64,
+        uploadedBy: req.dbUser?.id ?? null,
+      })
+      .returning({
+        id: documents.id,
+        fileName: documents.fileName,
+        mimeType: documents.mimeType,
+        sizeBytes: documents.sizeBytes,
+      });
+
+    res.status(201).json({
+      docId: doc.id,
+      fileName: doc.fileName,
+      mimeType: doc.mimeType,
+      sizeBytes: doc.sizeBytes,
+    });
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      return res.status(400).json({ error: error.issues[0]?.message || 'Invalid attachment payload' });
+    }
+    console.error('[FormConfig API] POST /attachments error:', error);
+    res.status(500).json({ error: 'Failed to upload custom field attachment' });
+  }
+});
+
+formConfigRouter.get('/attachments/:docId', async (req: AuthRequest, res) => {
+  try {
+    const docId = Number(req.params.docId);
+    if (!Number.isInteger(docId) || docId <= 0) {
+      return res.status(400).json({ error: 'Invalid attachment ID' });
+    }
+    const [doc] = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.id, docId), eq(documents.companyId, req.companyId!)))
+      .limit(1);
+    if (!doc) {
+      return res.status(404).json({ error: 'Attachment not found in this company' });
+    }
+    res.json({
+      docId: doc.id,
+      fileName: doc.fileName,
+      mimeType: doc.mimeType,
+      sizeBytes: doc.sizeBytes,
+      dataBase64: doc.dataBase64,
+    });
+  } catch (error) {
+    console.error('[FormConfig API] GET /attachments/:docId error:', error);
+    res.status(500).json({ error: 'Failed to load attachment' });
+  }
+});
+
+// ==================== LIVE PREVIEW SANDBOX SAMPLE RECORDS ====================
+formConfigRouter.get('/sample-records/:moduleKey', requirePermission('company.manage'), async (req: AuthRequest, res) => {
+  try {
+    const moduleKey = String(req.params.moduleKey);
+    if (!isValidModuleKey(moduleKey)) {
+      return res.status(400).json({ error: 'Unsupported ERP form module key' });
+    }
+    const cid = req.companyId!;
+
+    if (moduleKey === 'loading' || moduleKey === 'lr_entry' || moduleKey === 'unloading' || moduleKey === 'billing') {
+      const rows = await db
+        .select()
+        .from(lrs)
+        .where(eq(lrs.companyId, cid))
+        .orderBy(desc(lrs.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.lrNumber} · ${r.loadingStation} -> ${r.destinationStation}`,
+          standardValues: {
+            lrNumber: r.lrNumber,
+            lrDate: r.lrDate,
+            vehicleId: r.vehicleId ? String(r.vehicleId) : '',
+            driverId: r.driverId ? String(r.driverId) : '',
+            customerId: r.customerId ? String(r.customerId) : '',
+            consignorId: r.consignorId ? String(r.consignorId) : '',
+            consigneeId: r.consigneeId ? String(r.consigneeId) : '',
+            productName: r.productName,
+            loadingStation: r.loadingStation,
+            destinationStation: r.destinationStation,
+            grossWeight: Number(r.grossWeight || 0),
+            tareWeight: Number(r.tareWeight || 0),
+            netWeight: Number(r.netWeight || 0),
+            freightRate: Number(r.freightRate || 0),
+            totalFreight: Number(r.totalFreight || 0),
+            gstRate: Number(r.gstRate || 0),
+            gstAmount: Number(r.gstAmount || 0),
+            poNumber: r.poNumber || '',
+            freightOrderNumber: r.freightOrderNumber || '',
+            gatePassNumber: r.gatePassNumber || '',
+            remarks: r.remarks || '',
+            unloadingDate: r.unloadingDate || '',
+            unloadingNetWeight: r.unloadingNetWeight ? Number(r.unloadingNetWeight) : '',
+            shortageQty: r.shortageQty ? Number(r.shortageQty) : 0,
+            unloadingStatus: r.unloadingStatus,
+            billingStatus: r.billingStatus,
+            podStatus: r.podStatus,
+            branchName: r.branchName || '',
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'diesel_entry') {
+      const rows = await db
+        .select()
+        .from(dieselEntries)
+        .where(eq(dieselEntries.companyId, cid))
+        .orderBy(desc(dieselEntries.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.entryDate} · ${r.pumpName} (${r.quantityLitres}L)`,
+          standardValues: {
+            entryDate: r.entryDate,
+            vehicleId: r.vehicleId ? String(r.vehicleId) : '',
+            driverId: r.driverId ? String(r.driverId) : '',
+            supplierId: r.supplierId ? String(r.supplierId) : '',
+            pumpName: r.pumpName,
+            quantityLitres: Number(r.quantityLitres || 0),
+            ratePerLitre: Number(r.ratePerLitre || 0),
+            totalAmount: Number(r.totalAmount || 0),
+            odometerReading: r.odometerReading ?? '',
+            paymentMode: r.paymentMode,
+            invoiceNumber: r.invoiceNumber || '',
+            remarks: r.remarks || '',
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'vehicle_expense') {
+      const rows = await db
+        .select()
+        .from(vehicleExpenses)
+        .where(eq(vehicleExpenses.companyId, cid))
+        .orderBy(desc(vehicleExpenses.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.expenseDate} · ${r.category} (₹${r.amount})`,
+          standardValues: {
+            expenseDate: r.expenseDate,
+            vehicleId: r.vehicleId ? String(r.vehicleId) : '',
+            category: r.category,
+            amount: Number(r.amount || 0),
+            paymentMode: r.paymentMode,
+            accountName: r.accountName,
+            referenceNumber: r.referenceNumber || '',
+            remarks: r.remarks || '',
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'purchase_bill') {
+      const rows = await db
+        .select()
+        .from(purchaseBills)
+        .where(eq(purchaseBills.companyId, cid))
+        .orderBy(desc(purchaseBills.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.billNumber} · ${r.vendorBillNo} (₹${r.totalAmount})`,
+          standardValues: {
+            billNumber: r.billNumber,
+            vendorBillNo: r.vendorBillNo,
+            billDate: r.billDate,
+            dueDate: r.dueDate,
+            supplierId: r.supplierId ? String(r.supplierId) : '',
+            vehicleId: r.vehicleId ? String(r.vehicleId) : '',
+            gstMode: r.gstMode,
+            subtotal: Number(r.subtotal || 0),
+            otherCharges: Number(r.otherCharges || 0),
+            totalAmount: Number(r.totalAmount || 0),
+            tdsRate: Number(r.tdsRate || 0),
+            netPayable: Number(r.netPayable || 0),
+            remarks: r.remarks || '',
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'voucher_entry') {
+      const rows = await db
+        .select()
+        .from(vouchers)
+        .where(eq(vouchers.companyId, cid))
+        .orderBy(desc(vouchers.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.voucherNumber} · ${r.voucherType} (₹${r.totalDebit})`,
+          standardValues: {
+            voucherNumber: r.voucherNumber,
+            voucherType: r.voucherType,
+            voucherDate: r.voucherDate,
+            supplierId: r.supplierId ? String(r.supplierId) : '',
+            customerId: r.customerId ? String(r.customerId) : '',
+            referenceNo: r.referenceNo || '',
+            chequeNo: r.chequeNo || '',
+            narration: r.narration,
+            totalDebit: Number(r.totalDebit || 0),
+            totalCredit: Number(r.totalCredit || 0),
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'chart_of_accounts') {
+      const rows = await db
+        .select()
+        .from(accounts)
+        .where(eq(accounts.companyId, cid))
+        .orderBy(desc(accounts.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.code} — ${r.accountName}`,
+          standardValues: {
+            code: r.code,
+            accountName: r.accountName,
+            accountGroup: r.accountGroup,
+            subType: r.subType,
+            openingBalance: Number(r.openingBalance || 0),
+            openingSide: r.openingSide,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'vehicle_master') {
+      const rows = await db
+        .select()
+        .from(vehicles)
+        .where(eq(vehicles.companyId, cid))
+        .orderBy(desc(vehicles.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.registrationNumber}${r.vehicleType ? ` · ${r.vehicleType}` : ''}`,
+          standardValues: {
+            registrationNumber: r.registrationNumber,
+            vehicleType: r.vehicleType || '',
+            chassisNumber: r.chassisNumber || '',
+            engineNumber: r.engineNumber || '',
+            capacityMt: r.capacityMt ? Number(r.capacityMt) : '',
+            ownerName: r.ownerName || '',
+            ownershipType: r.ownershipType || 'owned',
+            fuelType: r.fuelType || 'diesel',
+            fitnessExpiry: r.fitnessExpiry || '',
+            insuranceExpiry: r.insuranceExpiry || '',
+            permitExpiry: r.permitExpiry || '',
+            pucExpiry: r.pucExpiry || '',
+            fastagId: r.fastagId || '',
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'driver_master') {
+      const rows = await db
+        .select()
+        .from(drivers)
+        .where(eq(drivers.companyId, cid))
+        .orderBy(desc(drivers.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.fullName} (${r.mobile})`,
+          standardValues: {
+            fullName: r.fullName,
+            fatherName: r.fatherName,
+            mobile: r.mobile,
+            address: r.address || '',
+            licenceNumber: r.licenceNumber,
+            licenceExpiry: r.licenceExpiry || '',
+            joiningDate: r.joiningDate || '',
+            salaryType: r.salaryType,
+            salaryRate: Number(r.salaryRate || 0),
+            assignedVehicleId: r.assignedVehicleId ? String(r.assignedVehicleId) : '',
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'customer_master') {
+      const rows = await db
+        .select()
+        .from(customers)
+        .where(eq(customers.companyId, cid))
+        .orderBy(desc(customers.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.customerName}${r.gstin ? ` (${r.gstin})` : ''}`,
+          standardValues: {
+            customerName: r.customerName,
+            companyName: r.companyName,
+            gstin: r.gstin || '',
+            pan: r.pan || '',
+            address: r.address || '',
+            billingAddress: r.billingAddress || '',
+            contactPerson: r.contactPerson || '',
+            mobile: r.mobile || '',
+            email: r.email || '',
+            paymentTermsDays: r.paymentTermsDays ?? 30,
+            creditLimit: Number(r.creditLimit || 0),
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'consignor_consignee') {
+      const rows = await db
+        .select()
+        .from(consignorsConsignees)
+        .where(eq(consignorsConsignees.companyId, cid))
+        .orderBy(desc(consignorsConsignees.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.name} (${r.partyType})`,
+          standardValues: {
+            partyType: r.partyType,
+            name: r.name,
+            gstin: r.gstin || '',
+            address: r.address || '',
+            city: r.city || '',
+            contactPerson: r.contactPerson || '',
+            mobile: r.mobile || '',
+            linkedCustomerId: r.linkedCustomerId ? String(r.linkedCustomerId) : '',
+            billingMode: r.billingMode || 'billed_to_customer',
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'supplier_master') {
+      const rows = await db
+        .select()
+        .from(suppliers)
+        .where(eq(suppliers.companyId, cid))
+        .orderBy(desc(suppliers.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.supplierName} (${r.supplierType})`,
+          standardValues: {
+            supplierType: r.supplierType,
+            supplierName: r.supplierName,
+            gstin: r.gstin || '',
+            address: r.address || '',
+            contactPerson: r.contactPerson || '',
+            mobile: r.mobile || '',
+            email: r.email || '',
+            paymentTermsDays: r.paymentTermsDays ?? 15,
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'freight_rates') {
+      const rows = await db
+        .select()
+        .from(freightRates)
+        .where(eq(freightRates.companyId, cid))
+        .orderBy(desc(freightRates.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.productName}: ${r.fromStation} -> ${r.toStation}`,
+          standardValues: {
+            customerId: String(r.customerId),
+            productName: r.productName,
+            fromStation: r.fromStation,
+            toStation: r.toStation,
+            rateBasis: r.rateBasis,
+            rateAmount: Number(r.rateAmount || 0),
+            driverSalaryRate: Number(r.driverSalaryRate || 0),
+            effectiveFrom: r.effectiveFrom || '',
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    if (moduleKey === 'reference_masters') {
+      const rows = await db
+        .select()
+        .from(referenceMasters)
+        .where(eq(referenceMasters.companyId, cid))
+        .orderBy(desc(referenceMasters.id))
+        .limit(8);
+      return res.json(
+        rows.map((r) => ({
+          id: r.id,
+          label: `${r.masterType}: ${r.name}`,
+          standardValues: {
+            masterType: r.masterType,
+            name: r.name,
+            code: r.code || '',
+            status: r.status,
+          },
+          customFields: (r.customFields as Record<string, unknown>) || {},
+        }))
+      );
+    }
+
+    return res.json([]);
+  } catch (error) {
+    console.error('[FormConfig API] GET /sample-records/:moduleKey error:', error);
+    res.status(500).json({ error: 'Failed to load sample records' });
   }
 });
 

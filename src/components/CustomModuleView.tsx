@@ -4,16 +4,21 @@ import {
   ArchiveRestore,
   ArrowDown,
   ArrowUp,
+  Calculator,
   Columns3,
   Download,
   Edit3,
   Eye,
   FileText,
+  Info,
+  Lock,
+  Paperclip,
   Plus,
   Printer,
   Search,
   Sparkles,
   Trash2,
+  Upload,
   Wrench,
   X,
 } from 'lucide-react';
@@ -27,8 +32,12 @@ import {
 } from '../lib/api';
 import { getCompanyBranding } from '../lib/branding';
 import { getCustomModuleIcon } from '../lib/custom-module-icons';
-import { downloadDynamicModulePdf } from '../lib/loading-pdf';
+import { downloadDynamicModulePdf, DynamicPdfChildTable } from '../lib/loading-pdf';
 import {
+  CustomChildTableColumn,
+  CustomModuleAttachmentMeta,
+  CustomModuleChildRowItem,
+  CustomModuleChildTableDef,
   CustomModuleDef,
   CustomModuleFieldDef,
   CustomModuleListColumn,
@@ -38,9 +47,19 @@ import {
   LookupOptionItem,
 } from '../shared/dev-tools-types';
 import { isCompanyOwnerRole } from '../shared/erp-types';
-import { PrintFieldConfig, PrintLayoutConfig } from '../shared/form-config-types';
+import {
+  isVisualHelperFieldType,
+  PrintFieldConfig,
+  PrintLayoutConfig,
+} from '../shared/form-config-types';
+import {
+  evaluateVisibilityRules,
+  recomputeAllChildTables,
+  recomputeParentFormulas,
+  recomputeRowFormulas,
+} from '../shared/formula-engine';
 import { ConfirmModal } from './ConfirmModal';
-import { DynamicPrintDocument } from './DynamicPrintDocument';
+import { DynamicPrintChildTable, DynamicPrintDocument } from './DynamicPrintDocument';
 import { SearchableSelect } from './SearchableSelect';
 
 const FORM_COL_SPAN_CLASS: Record<number, string> = {
@@ -57,15 +76,21 @@ const TEXT_ALIGN_CLASS: Record<string, string> = {
   right: 'text-right',
 };
 
+const ALLOWED_ATTACHMENT_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'application/pdf',
+]);
+const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+
 function normalizePrintColSpan(span: number): 3 | 4 | 6 | 8 | 12 {
   if (span === 3 || span === 4 || span === 6 || span === 8 || span === 12) return span;
   return 6;
 }
 
-function getLookupCacheKey(field: CustomModuleFieldDef): string {
-  const src = field.lookupConfig?.targetSource || '';
-  const disp = field.lookupConfig?.displayField || '';
-  return `${src}::${disp}`;
+function getLookupCacheKey(targetSource?: string, displayField?: string): string {
+  return `${targetSource || ''}::${displayField || ''}`;
 }
 
 function toDatetimeLocalInput(val: unknown): string {
@@ -80,6 +105,65 @@ function toDatetimeLocalInput(val: unknown): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function getTodayDateString(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function getTodayDatetimeLocalString(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+function formatFileSize(bytes?: number | null): string {
+  if (!bytes || !Number.isFinite(bytes)) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatFormulaValue(raw: unknown): string {
+  if (raw === null || raw === undefined || raw === '') return '-';
+  if (typeof raw === 'boolean') return raw ? 'Yes' : 'No';
+  const n = Number(raw);
+  if (typeof raw === 'number' || (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(n))) {
+    return n.toLocaleString('en-IN', { maximumFractionDigits: 3 });
+  }
+  return String(raw);
+}
+
+function formatChildCellDisplay(
+  col: CustomChildTableColumn,
+  raw: unknown,
+  lookupOptionsMap: Record<string, LookupOptionItem[]>
+): string {
+  if (raw === null || raw === undefined || raw === '') return '-';
+  if (col.colType === 'lookup' && col.lookupConfig?.targetSource) {
+    const cacheKey = getLookupCacheKey(col.lookupConfig.targetSource, col.lookupConfig.displayField);
+    const opts = lookupOptionsMap[cacheKey] || [];
+    const found = opts.find((o) => o.value === String(raw));
+    return found ? found.label : String(raw);
+  }
+  if (col.colType === 'currency') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? formatINRDecimals(n) : String(raw);
+  }
+  if (col.colType === 'decimal') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n.toLocaleString('en-IN', { maximumFractionDigits: 3 }) : String(raw);
+  }
+  if (col.colType === 'number') {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n.toLocaleString('en-IN', { maximumFractionDigits: 0 }) : String(raw);
+  }
+  if (col.colType === 'formula') {
+    return formatFormulaValue(raw);
+  }
+  return formatCustomFieldCellValue(raw);
+}
+
 function formatCustomFieldDisplay(
   field: CustomModuleFieldDef,
   record: CustomModuleRecordRow,
@@ -89,6 +173,16 @@ function formatCustomFieldDisplay(
     const resolved = record.resolvedLookups?.[field.fieldKey];
     if (resolved?.label) {
       return resolved.missing ? `${resolved.label} (Missing)` : resolved.label;
+    }
+    return forExportOrPrint ? '' : '-';
+  }
+
+  if (field.fieldType === 'attachment') {
+    const meta = record.attachments?.[field.fieldKey];
+    if (meta?.fileName) return meta.fileName;
+    const raw = record.data?.[field.fieldKey];
+    if (raw !== null && raw !== undefined && String(raw).trim() !== '') {
+      return 'Attached File';
     }
     return forExportOrPrint ? '' : '-';
   }
@@ -114,6 +208,12 @@ function formatCustomFieldDisplay(
       const n = Number(raw);
       return Number.isFinite(n) ? n.toLocaleString('en-IN', { maximumFractionDigits: 3 }) : String(raw);
     }
+    case 'percentage': {
+      const n = Number(raw);
+      return Number.isFinite(n) ? `${n}%` : String(raw);
+    }
+    case 'formula':
+      return formatFormulaValue(raw);
     case 'datetime': {
       const d = new Date(String(raw));
       return Number.isNaN(d.getTime())
@@ -123,6 +223,24 @@ function formatCustomFieldDisplay(
     default:
       return formatCustomFieldCellValue(raw);
   }
+}
+
+function buildBlankChildRowData(table: CustomModuleChildTableDef): Record<string, unknown> {
+  const rowData: Record<string, unknown> = {};
+  for (const col of table.columns || []) {
+    if (col.colType === 'formula') {
+      rowData[col.colKey] = 0;
+    } else if (col.defaultValue !== null && col.defaultValue !== undefined && col.defaultValue !== '') {
+      if (col.colType === 'date' && col.defaultValue.toLowerCase() === 'today') {
+        rowData[col.colKey] = getTodayDateString();
+      } else {
+        rowData[col.colKey] = col.defaultValue;
+      }
+    } else {
+      rowData[col.colKey] = '';
+    }
+  }
+  return recomputeRowFormulas(table.columns || [], rowData);
 }
 
 function buildCustomPrintLayout(
@@ -166,7 +284,11 @@ function buildCustomPrintLayout(
       colSpan: normalizePrintColSpan(f.colSpan),
       align: f.align,
       visible: true,
-      bold: f.required || f.fieldType === 'currency' || f.fieldType === 'lookup',
+      bold:
+        f.required ||
+        f.fieldType === 'currency' ||
+        f.fieldType === 'lookup' ||
+        f.fieldType === 'formula',
     })),
   ];
 
@@ -227,9 +349,23 @@ export function CustomModuleView({
   const [editingRecord, setEditingRecord] = useState<CustomModuleRecordRow | null>(null);
   const [manualRecordNo, setManualRecordNo] = useState('');
   const [formData, setFormData] = useState<Record<string, unknown>>({});
+  const [childRows, setChildRows] = useState<Record<string, CustomModuleChildRowItem[]>>({});
+  const [attachmentMetaMap, setAttachmentMetaMap] = useState<
+    Record<string, CustomModuleAttachmentMeta>
+  >({});
+  const [uploadingFieldKey, setUploadingFieldKey] = useState<string | null>(null);
   const [autoFillInfo, setAutoFillInfo] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Attachment Preview Modal state
+  const [previewAttachment, setPreviewAttachment] = useState<{
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    dataUrl: string;
+  } | null>(null);
+  const [loadingPreviewId, setLoadingPreviewId] = useState<number | null>(null);
 
   // Detail & Print Modals
   const [detailRecord, setDetailRecord] = useState<CustomModuleRecordRow | null>(null);
@@ -271,66 +407,79 @@ export function CustomModuleView({
     setDetailRecord(null);
     setPrintRecord(null);
     setFormOpen(false);
+    setPreviewAttachment(null);
     setLookupOptionsMap({});
     void fetchRecords();
   }, [moduleKey, erp?.activeCompany.id, fetchRecords]);
 
-  // Preload lookup options for all active lookup fields in this module
-  const activeLookupFields = useMemo(() => {
-    return (moduleDef?.fields || []).filter(
-      (f) => f.status === 'active' && f.fieldType === 'lookup' && f.lookupConfig?.targetSource
-    );
-  }, [moduleDef]);
-
-  const loadLookupOptionsForFields = useCallback(
-    async (fields: CustomModuleFieldDef[]) => {
-      const uniqueSpecs = new Map<string, { source: string; displayField: string }>();
-      for (const f of fields) {
-        if (!f.lookupConfig?.targetSource) continue;
-        const key = getLookupCacheKey(f);
-        if (!uniqueSpecs.has(key)) {
-          uniqueSpecs.set(key, {
+  // Collect all unique lookup specs across parent fields AND active child table columns
+  const allLookupSpecs = useMemo(() => {
+    const map = new Map<string, { source: string; displayField: string }>();
+    for (const f of moduleDef?.fields || []) {
+      if (f.status === 'active' && f.fieldType === 'lookup' && f.lookupConfig?.targetSource) {
+        const key = getLookupCacheKey(f.lookupConfig.targetSource, f.lookupConfig.displayField);
+        if (!map.has(key)) {
+          map.set(key, {
             source: f.lookupConfig.targetSource,
             displayField: f.lookupConfig.displayField || '',
           });
         }
       }
-
-      if (uniqueSpecs.size === 0) return;
-
-      const entries = await Promise.all(
-        Array.from(uniqueSpecs.entries()).map(async ([cacheKey, spec]) => {
-          try {
-            const qs = new URLSearchParams({
-              source: spec.source,
-              ...(spec.displayField ? { displayField: spec.displayField } : {}),
+    }
+    for (const tbl of moduleDef?.childTables || []) {
+      if (tbl.status !== 'active') continue;
+      for (const col of tbl.columns || []) {
+        if (col.colType === 'lookup' && col.lookupConfig?.targetSource) {
+          const key = getLookupCacheKey(
+            col.lookupConfig.targetSource,
+            col.lookupConfig.displayField
+          );
+          if (!map.has(key)) {
+            map.set(key, {
+              source: col.lookupConfig.targetSource,
+              displayField: col.lookupConfig.displayField || '',
             });
-            const opts = await apiRequest<LookupOptionItem[]>(
-              `/api/custom-modules/${encodeURIComponent(moduleKey)}/lookup-options?${qs.toString()}`
-            );
-            return [cacheKey, Array.isArray(opts) ? opts : []] as const;
-          } catch {
-            return [cacheKey, [] as LookupOptionItem[]] as const;
           }
-        })
-      );
-
-      setLookupOptionsMap((prev) => {
-        const next = { ...prev };
-        for (const [k, v] of entries) {
-          next[k] = v;
         }
-        return next;
-      });
-    },
-    [moduleKey]
-  );
+      }
+    }
+    return map;
+  }, [moduleDef]);
+
+  const loadAllLookupOptions = useCallback(async () => {
+    if (allLookupSpecs.size === 0) return;
+
+    const entries = await Promise.all(
+      Array.from(allLookupSpecs.entries()).map(async ([cacheKey, spec]) => {
+        try {
+          const qs = new URLSearchParams({
+            source: spec.source,
+            ...(spec.displayField ? { displayField: spec.displayField } : {}),
+          });
+          const opts = await apiRequest<LookupOptionItem[]>(
+            `/api/custom-modules/${encodeURIComponent(moduleKey)}/lookup-options?${qs.toString()}`
+          );
+          return [cacheKey, Array.isArray(opts) ? opts : []] as const;
+        } catch {
+          return [cacheKey, [] as LookupOptionItem[]] as const;
+        }
+      })
+    );
+
+    setLookupOptionsMap((prev) => {
+      const next = { ...prev };
+      for (const [k, v] of entries) {
+        next[k] = v;
+      }
+      return next;
+    });
+  }, [moduleKey, allLookupSpecs]);
 
   useEffect(() => {
-    if (activeLookupFields.length > 0) {
-      void loadLookupOptionsForFields(activeLookupFields);
+    if (allLookupSpecs.size > 0) {
+      void loadAllLookupOptions();
     }
-  }, [activeLookupFields, loadLookupOptionsForFields]);
+  }, [allLookupSpecs, loadAllLookupOptions]);
 
   const permissions: CustomModulePermissionSet = moduleDef?.permissions || {
     canView: true,
@@ -339,6 +488,7 @@ export function CustomModuleView({
     canDelete: isOwner,
     canPrint: isOwner,
     canExport: isOwner,
+    canUploadAttachments: isOwner,
   };
 
   const fieldsByKey = useMemo(() => {
@@ -360,6 +510,19 @@ export function CustomModuleView({
   const activeEntryFields = useMemo(
     () => activeFields.filter((f) => f.showInEntry),
     [activeFields]
+  );
+
+  const activeChildTables = useMemo(
+    () =>
+      [...(moduleDef?.childTables || [])]
+        .filter((t) => t.status === 'active')
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id),
+    [moduleDef]
+  );
+
+  const activeEntryChildTables = useMemo(
+    () => activeChildTables.filter((t) => t.showInEntry),
+    [activeChildTables]
   );
 
   const visibleTableColumns = useMemo(() => {
@@ -394,15 +557,31 @@ export function CustomModuleView({
     });
   }, [records, search, activeFields]);
 
+  const visibleEntryFields = useMemo(
+    () => activeEntryFields.filter((f) => evaluateVisibilityRules(f.visibilityRules, formData)),
+    [activeEntryFields, formData]
+  );
+
   const openCreateModal = () => {
     if (!moduleDef || !permissions.canCreate) return;
     const defaults: Record<string, unknown> = {};
-    for (const f of activeEntryFields) {
-      if (f.fieldType === 'checkbox') {
+    for (const f of activeFields) {
+      if (isVisualHelperFieldType(f.fieldType)) continue;
+      if (f.fieldType === 'formula') {
+        defaults[f.fieldKey] = 0;
+      } else if (f.fieldType === 'autonumber') {
+        defaults[f.fieldKey] = '';
+      } else if (f.fieldType === 'checkbox') {
         defaults[f.fieldKey] = f.defaultValue === 'true';
+      } else if (f.fieldType === 'multiselect') {
+        defaults[f.fieldKey] = f.defaultValue
+          ? String(f.defaultValue).split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
       } else if (f.defaultValue !== null && f.defaultValue !== undefined && f.defaultValue !== '') {
         if (f.fieldType === 'date' && f.defaultValue.toLowerCase() === 'today') {
-          defaults[f.fieldKey] = new Date().toISOString().slice(0, 10);
+          defaults[f.fieldKey] = getTodayDateString();
+        } else if (f.fieldType === 'datetime' && f.defaultValue.toLowerCase() === 'today') {
+          defaults[f.fieldKey] = getTodayDatetimeLocalString();
         } else {
           defaults[f.fieldKey] = f.defaultValue;
         }
@@ -410,38 +589,102 @@ export function CustomModuleView({
         defaults[f.fieldKey] = '';
       }
     }
+
+    const seededChild: Record<string, CustomModuleChildRowItem[]> = {};
+    for (const tbl of activeChildTables) {
+      const count = tbl.showInEntry ? Math.max(0, tbl.minRows) : 0;
+      const rows: CustomModuleChildRowItem[] = [];
+      for (let i = 0; i < count; i++) {
+        rows.push({
+          rowOrder: i + 1,
+          data: buildBlankChildRowData(tbl),
+        });
+      }
+      seededChild[tbl.tableKey] = rows;
+    }
+
+    const computedChild = recomputeAllChildTables(activeChildTables, seededChild);
+    const computedParent = recomputeParentFormulas(
+      activeFields,
+      defaults,
+      activeChildTables,
+      computedChild
+    );
+
     setEditingRecord(null);
     setManualRecordNo('');
-    setFormData(defaults);
+    setFormData(computedParent);
+    setChildRows(computedChild);
+    setAttachmentMetaMap({});
     setAutoFillInfo(null);
     setFormError(null);
     setFormOpen(true);
-    if (activeLookupFields.length > 0) {
-      void loadLookupOptionsForFields(activeLookupFields);
+    if (allLookupSpecs.size > 0) {
+      void loadAllLookupOptions();
     }
   };
 
   const openEditModal = (rec: CustomModuleRecordRow) => {
     if (!moduleDef || !permissions.canEdit) return;
     const initial: Record<string, unknown> = {};
-    for (const f of activeEntryFields) {
+    for (const f of activeFields) {
+      if (isVisualHelperFieldType(f.fieldType)) continue;
       const val = rec.data?.[f.fieldKey];
       if (f.fieldType === 'checkbox') {
         initial[f.fieldKey] = val === true || val === 'true' || val === 1 || val === '1';
+      } else if (f.fieldType === 'multiselect') {
+        initial[f.fieldKey] = Array.isArray(val)
+          ? val
+          : typeof val === 'string' && val.trim()
+          ? val.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
       } else if (f.fieldType === 'datetime') {
         initial[f.fieldKey] = toDatetimeLocalInput(val);
+      } else if (f.fieldType === 'formula') {
+        initial[f.fieldKey] = val ?? 0;
       } else {
         initial[f.fieldKey] = val ?? '';
       }
     }
+
+    const seededChild: Record<string, CustomModuleChildRowItem[]> = {};
+    for (const tbl of activeChildTables) {
+      const existing: CustomModuleChildRowItem[] = [...(rec.childRows?.[tbl.tableKey] || [])].map(
+        (r, idx) => ({
+          id: r.id,
+          rowOrder: idx + 1,
+          data: { ...(r.data || {}) },
+        })
+      );
+      if (tbl.showInEntry) {
+        while (existing.length < tbl.minRows) {
+          existing.push({
+            rowOrder: existing.length + 1,
+            data: buildBlankChildRowData(tbl),
+          });
+        }
+      }
+      seededChild[tbl.tableKey] = existing;
+    }
+
+    const computedChild = recomputeAllChildTables(activeChildTables, seededChild);
+    const computedParent = recomputeParentFormulas(
+      activeFields,
+      initial,
+      activeChildTables,
+      computedChild
+    );
+
     setEditingRecord(rec);
     setManualRecordNo(rec.recordNumber);
-    setFormData(initial);
+    setFormData(computedParent);
+    setChildRows(computedChild);
+    setAttachmentMetaMap({ ...(rec.attachments || {}) });
     setAutoFillInfo(null);
     setFormError(null);
     setFormOpen(true);
-    if (activeLookupFields.length > 0) {
-      void loadLookupOptionsForFields(activeLookupFields);
+    if (allLookupSpecs.size > 0) {
+      void loadAllLookupOptions();
     }
   };
 
@@ -456,14 +699,19 @@ export function CustomModuleView({
         nextValue !== undefined &&
         String(nextValue).trim() !== ''
       ) {
-        const cacheKey = getLookupCacheKey(field);
+        const cacheKey = getLookupCacheKey(
+          field.lookupConfig.targetSource,
+          field.lookupConfig.displayField
+        );
         const opts = lookupOptionsMap[cacheKey] || [];
         const selectedOpt = opts.find((o) => o.value === String(nextValue));
         if (selectedOpt) {
           const filledLabels: string[] = [];
           for (const rule of field.lookupConfig.autoFillRules) {
             const targetField = fieldsByKey.get(rule.targetFieldKey);
-            if (!targetField || targetField.status !== 'active') continue;
+            if (!targetField || targetField.status !== 'active' || targetField.fieldType === 'formula') {
+              continue;
+            }
             const rawFilled = selectedOpt.fields?.[rule.sourceField];
             if (rawFilled !== undefined && rawFilled !== null && rawFilled !== '') {
               if (targetField.fieldType === 'checkbox') {
@@ -485,8 +733,161 @@ export function CustomModuleView({
         }
       }
 
-      return next;
+      return recomputeParentFormulas(activeFields, next, activeChildTables, childRows);
     });
+  };
+
+  const handleChildCellChange = (
+    table: CustomModuleChildTableDef,
+    rowIdx: number,
+    col: CustomChildTableColumn,
+    nextVal: unknown
+  ) => {
+    setChildRows((prev) => {
+      const rows = [...(prev[table.tableKey] || [])];
+      const targetRow = rows[rowIdx];
+      if (!targetRow) return prev;
+      const updatedRawData = { ...targetRow.data, [col.colKey]: nextVal };
+      rows[rowIdx] = {
+        ...targetRow,
+        data: recomputeRowFormulas(table.columns || [], updatedRawData),
+      };
+      const nextChild = { ...prev, [table.tableKey]: rows };
+      setFormData((prevForm) =>
+        recomputeParentFormulas(activeFields, prevForm, activeChildTables, nextChild)
+      );
+      return nextChild;
+    });
+  };
+
+  const handleAddChildRow = (table: CustomModuleChildTableDef) => {
+    setChildRows((prev) => {
+      const current = prev[table.tableKey] || [];
+      if (current.length >= table.maxRows) return prev;
+      const nextRows = [
+        ...current,
+        {
+          rowOrder: current.length + 1,
+          data: buildBlankChildRowData(table),
+        },
+      ];
+      const nextChild = { ...prev, [table.tableKey]: nextRows };
+      setFormData((prevForm) =>
+        recomputeParentFormulas(activeFields, prevForm, activeChildTables, nextChild)
+      );
+      return nextChild;
+    });
+  };
+
+  const handleRemoveChildRow = (table: CustomModuleChildTableDef, rowIdx: number) => {
+    setChildRows((prev) => {
+      const current = prev[table.tableKey] || [];
+      if (current.length <= table.minRows) return prev;
+      const nextRows = current
+        .filter((_, idx) => idx !== rowIdx)
+        .map((r, idx) => ({ ...r, rowOrder: idx + 1 }));
+      const nextChild = { ...prev, [table.tableKey]: nextRows };
+      setFormData((prevForm) =>
+        recomputeParentFormulas(activeFields, prevForm, activeChildTables, nextChild)
+      );
+      return nextChild;
+    });
+  };
+
+  const handleUploadAttachment = async (field: CustomModuleFieldDef, file: File) => {
+    if (!permissions.canUploadAttachments) {
+      setFormError('You do not have permission to upload attachments.');
+      return;
+    }
+    if (!ALLOWED_ATTACHMENT_MIME.has(file.type)) {
+      setFormError('Only PNG, JPEG, WebP images and PDF files up to 4 MB are permitted.');
+      return;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      setFormError(`"${file.name}" exceeds the 4 MB upload limit.`);
+      return;
+    }
+
+    setFormError(null);
+    setUploadingFieldKey(field.fieldKey);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Failed to read selected file'));
+        reader.readAsDataURL(file);
+      });
+
+      const uploaded = await apiRequest<CustomModuleAttachmentMeta>(
+        `/api/custom-modules/${encodeURIComponent(moduleKey)}/attachments`,
+        {
+          method: 'POST',
+          body: {
+            fieldKey: field.fieldKey,
+            recordId: editingRecord?.id ?? null,
+            fileName: file.name,
+            mimeType: file.type,
+            dataBase64: dataUrl,
+          },
+        }
+      );
+
+      setAttachmentMetaMap((prev) => ({
+        ...prev,
+        [field.fieldKey]: uploaded,
+      }));
+      handleFieldValueChange(field, String(uploaded.id));
+    } catch (err: any) {
+      setFormError(err?.message || 'Failed to upload attachment.');
+    } finally {
+      setUploadingFieldKey(null);
+    }
+  };
+
+  const handleRemoveAttachment = async (field: CustomModuleFieldDef) => {
+    if (!permissions.canUploadAttachments) return;
+    const rawVal = formData[field.fieldKey];
+    const attId = Number(rawVal);
+
+    if (!editingRecord && Number.isInteger(attId) && attId > 0) {
+      try {
+        await apiRequest(
+          `/api/custom-modules/${encodeURIComponent(moduleKey)}/attachments/${attId}`,
+          { method: 'DELETE' }
+        );
+      } catch {
+        // Ignore cleanup failure for unlinked draft attachment
+      }
+    }
+
+    setAttachmentMetaMap((prev) => {
+      const copy = { ...prev };
+      delete copy[field.fieldKey];
+      return copy;
+    });
+    handleFieldValueChange(field, '');
+  };
+
+  const handleOpenAttachmentPreview = async (attId: number) => {
+    if (!Number.isInteger(attId) || attId <= 0) return;
+    try {
+      setLoadingPreviewId(attId);
+      setErrorMsg(null);
+      const data = await apiRequest<{
+        id: number;
+        fileName: string;
+        mimeType: string;
+        sizeBytes: number;
+        dataUrl: string;
+      }>(`/api/custom-modules/${encodeURIComponent(moduleKey)}/attachments/${attId}`);
+      setPreviewAttachment(data);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to load attachment preview.';
+      if (formOpen) setFormError(msg);
+      else setErrorMsg(msg);
+    } finally {
+      setLoadingPreviewId(null);
+    }
   };
 
   const handleSaveRecord = async (e: React.FormEvent) => {
@@ -494,16 +895,69 @@ export function CustomModuleView({
     if (!moduleDef) return;
     setFormError(null);
 
-    // Client-side required check on active visible entry fields
+    // Client-side required check on active, conditionally-visible entry fields
     for (const f of activeEntryFields) {
-      if (!f.required) continue;
+      if (
+        f.fieldType === 'formula' ||
+        f.fieldType === 'autonumber' ||
+        isVisualHelperFieldType(f.fieldType) ||
+        !f.required
+      ) {
+        continue;
+      }
+      if (!evaluateVisibilityRules(f.visibilityRules, formData)) continue;
       const val = formData[f.fieldKey];
-      if (f.fieldType === 'checkbox') continue;
+      if (f.fieldType === 'checkbox') {
+        if (val !== true) {
+          setFormError(`"${f.label}" must be checked.`);
+          return;
+        }
+        continue;
+      }
+      if (f.fieldType === 'multiselect') {
+        if (!Array.isArray(val) || val.length === 0) {
+          setFormError(`"${f.label}" requires at least one selection.`);
+          return;
+        }
+        continue;
+      }
       if (val === null || val === undefined || String(val).trim() === '') {
         setFormError(`"${f.label}" is required.`);
         return;
       }
     }
+
+    // Client-side validation for active entry child tables
+    for (const tbl of activeEntryChildTables) {
+      const rows = childRows[tbl.tableKey] || [];
+      if (rows.length < tbl.minRows) {
+        setFormError(`"${tbl.title}" requires at least ${tbl.minRows} row(s).`);
+        return;
+      }
+      if (rows.length > tbl.maxRows) {
+        setFormError(`"${tbl.title}" allows a maximum of ${tbl.maxRows} row(s).`);
+        return;
+      }
+      for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+        const rData = rows[rIdx]?.data || {};
+        for (const col of tbl.columns || []) {
+          if (col.colType === 'formula' || !col.required) continue;
+          const cellVal = rData[col.colKey];
+          if (cellVal === null || cellVal === undefined || String(cellVal).trim() === '') {
+            setFormError(`"${tbl.title}" Row #${rIdx + 1}: "${col.label}" is required.`);
+            return;
+          }
+        }
+      }
+    }
+
+    const normalizedChild = recomputeAllChildTables(activeChildTables, childRows);
+    const normalizedParent = recomputeParentFormulas(
+      activeFields,
+      formData,
+      activeChildTables,
+      normalizedChild
+    );
 
     try {
       setSaving(true);
@@ -512,7 +966,10 @@ export function CustomModuleView({
           `/api/custom-modules/${encodeURIComponent(moduleKey)}/records/${editingRecord.id}`,
           {
             method: 'PUT',
-            body: { data: formData },
+            body: {
+              data: normalizedParent,
+              childRows: normalizedChild,
+            },
           }
         );
         setNoticeMsg(`Updated ${editingRecord.recordNumber} successfully.`);
@@ -523,7 +980,8 @@ export function CustomModuleView({
             method: 'POST',
             body: {
               ...(manualRecordNo.trim() ? { recordNumber: manualRecordNo.trim() } : {}),
-              data: formData,
+              data: normalizedParent,
+              childRows: normalizedChild,
             },
           }
         );
@@ -588,13 +1046,13 @@ export function CustomModuleView({
 
     for (const col of [...listOrder].sort((a, b) => a.order - b.order)) {
       const f = fieldsByKey.get(col.key);
-      if (f && f.status === 'active' && f.showInCsv) {
+      if (f && f.status === 'active' && f.showInCsv && !isVisualHelperFieldType(f.fieldType)) {
         csvFieldCols.push(f);
         seen.add(f.fieldKey);
       }
     }
     for (const f of activeFields) {
-      if (f.showInCsv && !seen.has(f.fieldKey)) {
+      if (f.showInCsv && !isVisualHelperFieldType(f.fieldType) && !seen.has(f.fieldKey)) {
         csvFieldCols.push(f);
         seen.add(f.fieldKey);
       }
@@ -651,15 +1109,18 @@ export function CustomModuleView({
     setDraftColumns(copy.map((c, i) => ({ ...c, order: i + 1 })));
   };
 
-  const printFields = useMemo(
-    () => activeFields.filter((f) => f.showInPrint),
-    [activeFields]
-  );
-
   const printLayoutConfig = useMemo(() => {
     if (!moduleDef) return null;
-    return buildCustomPrintLayout(moduleDef, printFields);
-  }, [moduleDef, printFields]);
+    const fieldsForPrint = printRecord
+      ? activeFields.filter(
+          (f) =>
+            f.showInPrint &&
+            !isVisualHelperFieldType(f.fieldType) &&
+            evaluateVisibilityRules(f.visibilityRules, printRecord.data || {})
+        )
+      : activeFields.filter((f) => f.showInPrint && !isVisualHelperFieldType(f.fieldType));
+    return buildCustomPrintLayout(moduleDef, fieldsForPrint);
+  }, [moduleDef, activeFields, printRecord]);
 
   const buildPrintValues = useCallback(
     (rec: CustomModuleRecordRow): Record<string, string> => {
@@ -676,6 +1137,41 @@ export function CustomModuleView({
       return vals;
     },
     [activeFields]
+  );
+
+  const buildPrintChildTables = useCallback(
+    (rec: CustomModuleRecordRow): DynamicPrintChildTable[] & DynamicPdfChildTable[] => {
+      return activeChildTables
+        .filter((tbl) => tbl.showInPrint && (tbl.columns || []).length > 0)
+        .map((tbl) => {
+          const rawRows = rec.childRows?.[tbl.tableKey] || [];
+          const resolvedRows = rawRows.map((row) => {
+            const mappedData: Record<string, unknown> = { ...(row.data || {}) };
+            for (const col of tbl.columns || []) {
+              if (col.colType === 'lookup' && col.lookupConfig?.targetSource) {
+                mappedData[col.colKey] = formatChildCellDisplay(
+                  col,
+                  row.data?.[col.colKey],
+                  lookupOptionsMap
+                );
+              }
+            }
+            return { data: mappedData };
+          });
+          return {
+            title: tbl.title,
+            columns: (tbl.columns || []).map((c) => ({
+              colKey: c.colKey,
+              label: c.label,
+              colType: c.colType,
+              align: c.align || (c.colType === 'currency' || c.colType === 'number' || c.colType === 'decimal' || c.colType === 'formula' ? 'right' : 'left'),
+              sumInFooter: Boolean(c.sumInFooter),
+            })),
+            rows: resolvedRows,
+          };
+        });
+    },
+    [activeChildTables, lookupOptionsMap]
   );
 
   const branding = useMemo(
@@ -712,6 +1208,15 @@ export function CustomModuleView({
       }))
       .filter((x) => x.hasRaw);
   }, [detailRecord, moduleDef]);
+
+  const detailVisibleFields = useMemo(() => {
+    if (!detailRecord) return [];
+    return activeFields.filter(
+      (f) =>
+        !isVisualHelperFieldType(f.fieldType) &&
+        evaluateVisibilityRules(f.visibilityRules, detailRecord.data || {})
+    );
+  }, [activeFields, detailRecord]);
 
   if (loading && !moduleDef) {
     return (
@@ -765,7 +1270,7 @@ export function CustomModuleView({
             <button
               type="button"
               onClick={onEditInDevTools}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Wrench className="w-3.5 h-3.5" />
               <span>Customize in Developer Tools</span>
@@ -776,7 +1281,7 @@ export function CustomModuleView({
               type="button"
               onClick={handleExportCsv}
               disabled={filteredRecords.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export CSV</span>
@@ -786,7 +1291,7 @@ export function CustomModuleView({
             <button
               type="button"
               onClick={openCreateModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>New {moduleDef.name}</span>
@@ -860,7 +1365,7 @@ export function CustomModuleView({
               <button
                 type="button"
                 onClick={() => setColsMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Columns3 className="w-3.5 h-3.5" />
                 <span>Columns</span>
@@ -998,6 +1503,22 @@ export function CustomModuleView({
                               (Archived)
                             </span>
                           )}
+                          {rec.approvalStatus === 'pending' && (
+                            <span className="ml-2 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-sans font-semibold text-amber-800">
+                              <Lock className="w-2.5 h-2.5" />
+                              Pending Approval
+                            </span>
+                          )}
+                          {rec.approvalStatus === 'approved' && (
+                            <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-[10px] font-sans font-semibold text-emerald-700">
+                              Approved
+                            </span>
+                          )}
+                          {rec.approvalStatus === 'rejected' && (
+                            <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[10px] font-sans font-semibold text-red-700">
+                              Rejected
+                            </span>
+                          )}
                         </td>
                       );
                     }
@@ -1013,16 +1534,31 @@ export function CustomModuleView({
                     const isNumeric =
                       f.fieldType === 'currency' ||
                       f.fieldType === 'number' ||
-                      f.fieldType === 'decimal';
+                      f.fieldType === 'decimal' ||
+                      f.fieldType === 'formula';
+                    const display = formatCustomFieldDisplay(f, rec, false);
+                    const attMeta = f.fieldType === 'attachment' ? rec.attachments?.[f.fieldKey] : undefined;
+
                     return (
                       <td
                         key={col.key}
                         className={`py-2.5 px-3.5 max-w-[260px] truncate ${alignCls} ${
                           isNumeric ? 'font-mono tabular-nums text-slate-900' : 'text-slate-800'
                         }`}
-                        title={formatCustomFieldDisplay(f, rec, false)}
+                        title={display}
                       >
-                        {formatCustomFieldDisplay(f, rec, false)}
+                        {attMeta ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAttachmentPreview(attMeta.id)}
+                            className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium cursor-pointer max-w-full truncate"
+                          >
+                            <Paperclip className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{attMeta.fileName}</span>
+                          </button>
+                        ) : (
+                          display
+                        )}
                       </td>
                     );
                   })}
@@ -1046,39 +1582,51 @@ export function CustomModuleView({
                           <Printer className="w-3.5 h-3.5" />
                         </button>
                       )}
-                      {permissions.canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => openEditModal(rec)}
-                          title="Edit record"
-                          className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded cursor-pointer"
+                      {rec.approvalStatus === 'pending' ? (
+                        <span
+                          title="Locked while awaiting decision in Approver Inbox"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-50 text-amber-800 text-[10px] font-semibold"
                         >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {permissions.canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => handleToggleArchive(rec)}
-                          title={rec.status === 'archived' ? 'Restore record' : 'Archive record'}
-                          className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded cursor-pointer"
-                        >
-                          {rec.status === 'archived' ? (
-                            <ArchiveRestore className="w-3.5 h-3.5" />
-                          ) : (
-                            <Archive className="w-3.5 h-3.5" />
+                          <Lock className="w-3 h-3" />
+                          Locked
+                        </span>
+                      ) : (
+                        <>
+                          {permissions.canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(rec)}
+                              title="Edit record"
+                              className="p-1.5 text-slate-500 hover:text-blue-700 hover:bg-blue-50 rounded cursor-pointer"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
                           )}
-                        </button>
-                      )}
-                      {permissions.canDelete && (
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget(rec)}
-                          title="Delete permanently"
-                          className="p-1.5 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                          {permissions.canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleArchive(rec)}
+                              title={rec.status === 'archived' ? 'Restore record' : 'Archive record'}
+                              className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded cursor-pointer"
+                            >
+                              {rec.status === 'archived' ? (
+                                <ArchiveRestore className="w-3.5 h-3.5" />
+                              ) : (
+                                <Archive className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                          {permissions.canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(rec)}
+                              title="Delete permanently"
+                              className="p-1.5 text-slate-500 hover:text-red-700 hover:bg-red-50 rounded cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
                   </td>
@@ -1092,7 +1640,7 @@ export function CustomModuleView({
       {/* Add / Edit Record Modal */}
       {formOpen && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 no-print">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-5xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900">
@@ -1102,7 +1650,7 @@ export function CustomModuleView({
                 </h2>
                 <p className="text-[11px] text-slate-500">
                   {editingRecord
-                    ? 'Update record fields; linked modules and historical values remain safely preserved.'
+                    ? 'Update record fields; formulas, line items, and historical values remain safely calculated.'
                     : `Auto-number preview: ${formatCustomRecordNumber(
                         moduleDef.numberPrefix,
                         moduleDef.nextNumber
@@ -1118,7 +1666,7 @@ export function CustomModuleView({
               </button>
             </div>
 
-            <form onSubmit={handleSaveRecord} className="flex-1 overflow-y-auto p-5 space-y-4">
+            <form onSubmit={handleSaveRecord} className="flex-1 overflow-y-auto p-5 space-y-5">
               {formError && (
                 <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">
                   {formError}
@@ -1152,26 +1700,157 @@ export function CustomModuleView({
                 </div>
               )}
 
-              {activeEntryFields.length === 0 ? (
+              {visibleEntryFields.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-lg">
-                  No active entry fields configured for this module yet.
+                  No active entry fields visible for the current state.
                 </div>
               ) : (
                 <div className="grid grid-cols-12 gap-4">
-                  {activeEntryFields.map((field) => {
+                  {visibleEntryFields.map((field) => {
                     const spanCls = FORM_COL_SPAN_CLASS[field.colSpan] || 'col-span-12 sm:col-span-6';
                     const val = formData[field.fieldKey];
+
+                    if (field.fieldType === 'section_header') {
+                      return (
+                        <div key={field.fieldKey} className="col-span-12 pt-2 border-b border-slate-200 pb-1.5">
+                          <div className="text-xs font-bold uppercase tracking-wider text-slate-800">
+                            {field.label}
+                          </div>
+                          {(field.defaultValue || field.placeholder) && (
+                            <p className="text-[11px] text-slate-500 mt-0.5">
+                              {field.defaultValue || field.placeholder}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (field.fieldType === 'divider') {
+                      return (
+                        <div key={field.fieldKey} className="col-span-12 py-1">
+                          <hr className="border-slate-200" />
+                        </div>
+                      );
+                    }
+                    if (field.fieldType === 'info_note') {
+                      return (
+                        <div
+                          key={field.fieldKey}
+                          className="col-span-12 p-3 rounded-lg border border-blue-200 bg-blue-50/70 text-xs text-blue-900 flex items-start gap-2"
+                        >
+                          <Info className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                          <div>
+                            <div className="font-semibold">{field.label}</div>
+                            {(field.defaultValue || field.placeholder) && (
+                              <div className="text-[11px] text-blue-800 mt-0.5">
+                                {field.defaultValue || field.placeholder}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
 
                     return (
                       <div key={field.fieldKey} className={spanCls}>
                         {field.fieldType !== 'checkbox' && (
                           <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                             {field.label}
-                            {field.required && <span className="text-red-600 ml-0.5">*</span>}
+                            {field.required && field.fieldType !== 'formula' && field.fieldType !== 'autonumber' && (
+                              <span className="text-red-600 ml-0.5">*</span>
+                            )}
+                            {field.isUnique && (
+                              <span className="ml-1.5 text-[10px] font-normal text-amber-700">
+                                (Unique)
+                              </span>
+                            )}
                           </label>
                         )}
 
-                        {field.fieldType === 'textarea' ? (
+                        {field.fieldType === 'formula' ? (
+                          <div className="w-full px-3 py-2 text-xs rounded-md border border-slate-200 bg-slate-50 text-slate-900 font-mono font-bold tabular-nums flex items-center justify-between gap-2">
+                            <span className="truncate">{formatFormulaValue(val)}</span>
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] font-sans font-medium text-indigo-700 shrink-0"
+                              title={field.formulaExpression || ''}
+                            >
+                              <Calculator className="w-3 h-3" />
+                              Auto
+                            </span>
+                          </div>
+                        ) : field.fieldType === 'autonumber' ? (
+                          <div className="w-full px-3 py-2 text-xs rounded-md border border-slate-200 bg-slate-50 text-slate-700 font-mono font-semibold flex items-center justify-between gap-2">
+                            <span className="truncate">
+                              {val ? String(val) : 'Generated automatically on save'}
+                            </span>
+                            <span className="text-[10px] font-sans text-slate-500 shrink-0">
+                              Auto-Number
+                            </span>
+                          </div>
+                        ) : field.fieldType === 'attachment' ? (
+                          <div className="space-y-1.5">
+                            {val && String(val).trim() !== '' ? (
+                              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-md border border-slate-200 bg-slate-50 text-xs">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <Paperclip className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                                  <span className="truncate font-medium text-slate-800">
+                                    {attachmentMetaMap[field.fieldKey]?.fileName || 'Attached File'}
+                                  </span>
+                                  {attachmentMetaMap[field.fieldKey]?.sizeBytes ? (
+                                    <span className="text-[10px] text-slate-500 shrink-0 tabular-nums">
+                                      ({formatFileSize(attachmentMetaMap[field.fieldKey].sizeBytes)})
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={loadingPreviewId === Number(val)}
+                                    onClick={() => handleOpenAttachmentPreview(Number(val))}
+                                    className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-blue-700 hover:bg-blue-50 cursor-pointer"
+                                  >
+                                    {loadingPreviewId === Number(val) ? 'Loading...' : 'View'}
+                                  </button>
+                                  {permissions.canUploadAttachments && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveAttachment(field)}
+                                      className="p-1 text-slate-500 hover:text-red-700 rounded cursor-pointer"
+                                      title="Remove file"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            ) : permissions.canUploadAttachments ? (
+                              <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-md border border-dashed border-slate-300 bg-white hover:bg-slate-50 text-xs text-slate-600 cursor-pointer">
+                                <span className="flex items-center gap-2 truncate">
+                                  <Upload className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                  <span>
+                                    {uploadingFieldKey === field.fieldKey
+                                      ? 'Uploading file...'
+                                      : 'Choose PNG, JPG, WebP or PDF (max 4 MB)'}
+                                  </span>
+                                </span>
+                                <input
+                                  type="file"
+                                  accept=".png,.jpg,.jpeg,.webp,.pdf,image/png,image/jpeg,image/webp,application/pdf"
+                                  disabled={uploadingFieldKey === field.fieldKey}
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    if (file) void handleUploadAttachment(field, file);
+                                    e.currentTarget.value = '';
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                            ) : (
+                              <div className="px-3 py-2 rounded-md border border-slate-200 bg-slate-50 text-[11px] text-slate-500">
+                                Attachment upload disabled for your account.
+                              </div>
+                            )}
+                          </div>
+                        ) : field.fieldType === 'textarea' ? (
                           <textarea
                             rows={3}
                             required={field.required}
@@ -1194,6 +1873,52 @@ export function CustomModuleView({
                               </option>
                             ))}
                           </select>
+                        ) : field.fieldType === 'radio' ? (
+                          <div className="flex flex-wrap gap-3 pt-1">
+                            {(field.options || []).map((opt) => (
+                              <label key={opt} className="inline-flex items-center gap-1.5 text-xs text-slate-800 cursor-pointer">
+                                <input
+                                  type="radio"
+                                  name={`cm_${field.fieldKey}`}
+                                  value={opt}
+                                  checked={String(val ?? '') === opt}
+                                  onChange={() => handleFieldValueChange(field, opt)}
+                                  className="text-blue-700 focus:ring-blue-600"
+                                />
+                                <span>{opt}</span>
+                              </label>
+                            ))}
+                          </div>
+                        ) : field.fieldType === 'multiselect' ? (
+                          <div className="flex flex-wrap gap-1.5 p-2 rounded-md border border-slate-300 bg-white">
+                            {(field.options || []).map((opt) => {
+                              const arr = Array.isArray(val) ? val.map(String) : [];
+                              const checked = arr.includes(opt);
+                              return (
+                                <label
+                                  key={opt}
+                                  className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] cursor-pointer ${
+                                    checked
+                                      ? 'border-blue-600 bg-blue-50 text-blue-900 font-medium'
+                                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                                  }`}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      const nextArr = e.target.checked
+                                        ? [...arr, opt]
+                                        : arr.filter((item) => item !== opt);
+                                      handleFieldValueChange(field, nextArr);
+                                    }}
+                                    className="rounded border-slate-300 text-blue-700"
+                                  />
+                                  <span>{opt}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
                         ) : field.fieldType === 'checkbox' ? (
                           <label className="flex items-center gap-2.5 pt-5 text-xs font-medium text-slate-800 cursor-pointer">
                             <input
@@ -1206,7 +1931,14 @@ export function CustomModuleView({
                           </label>
                         ) : field.fieldType === 'lookup' ? (
                           <SearchableSelect
-                            options={(lookupOptionsMap[getLookupCacheKey(field)] || []).map((o) => ({
+                            options={(
+                              lookupOptionsMap[
+                                getLookupCacheKey(
+                                  field.lookupConfig?.targetSource,
+                                  field.lookupConfig?.displayField
+                                )
+                              ] || []
+                            ).map((o) => ({
                               value: o.value,
                               label: o.label,
                               subLabel: o.subLabel,
@@ -1217,13 +1949,36 @@ export function CustomModuleView({
                             allowEmpty={!field.required}
                             placeholder={field.placeholder || `Search ${field.label}...`}
                           />
+                        ) : field.fieldType === 'percentage' ? (
+                          <div className="relative">
+                            <input
+                              type="number"
+                              step="0.01"
+                              required={field.required}
+                              value={String(val ?? '')}
+                              onChange={(e) => handleFieldValueChange(field, e.target.value)}
+                              placeholder={field.placeholder || '0'}
+                              className="w-full pl-3 pr-7 py-2 text-xs font-mono tabular-nums rounded-md border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                            />
+                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-slate-400 font-mono">
+                              %
+                            </span>
+                          </div>
                         ) : (
                           <input
                             type={
                               field.fieldType === 'date'
                                 ? 'date'
+                                : field.fieldType === 'time'
+                                ? 'time'
                                 : field.fieldType === 'datetime'
                                 ? 'datetime-local'
+                                : field.fieldType === 'email'
+                                ? 'email'
+                                : field.fieldType === 'url'
+                                ? 'url'
+                                : field.fieldType === 'phone'
+                                ? 'tel'
                                 : field.fieldType === 'number' ||
                                   field.fieldType === 'decimal' ||
                                   field.fieldType === 'currency'
@@ -1258,6 +2013,225 @@ export function CustomModuleView({
                 </div>
               )}
 
+              {/* Repeatable Child Tables */}
+              {activeEntryChildTables.map((tbl) => {
+                const rows = childRows[tbl.tableKey] || [];
+                const cols = tbl.columns || [];
+                const hasFooterSum = cols.some((c) => c.sumInFooter);
+
+                return (
+                  <div
+                    key={tbl.tableKey}
+                    className="rounded-xl border border-slate-200 bg-slate-50/40 overflow-hidden"
+                  >
+                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-slate-900">
+                          {tbl.title}
+                          <span className="ml-2 text-[10px] font-mono font-normal text-slate-500">
+                            ({rows.length}/{tbl.maxRows} rows)
+                          </span>
+                        </div>
+                        {tbl.description && (
+                          <div className="text-[11px] text-slate-500">{tbl.description}</div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAddChildRow(tbl)}
+                        disabled={rows.length >= tbl.maxRows}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>Add Row</span>
+                      </button>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-white text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                            <th className="py-2 px-2.5 w-8 text-center">#</th>
+                            {cols.map((col) => (
+                              <th
+                                key={col.colKey}
+                                className={`py-2 px-2.5 whitespace-nowrap ${
+                                  TEXT_ALIGN_CLASS[col.align || 'left'] || 'text-left'
+                                }`}
+                              >
+                                {col.label}
+                                {col.required && col.colType !== 'formula' && (
+                                  <span className="text-red-600 ml-0.5">*</span>
+                                )}
+                              </th>
+                            ))}
+                            <th className="py-2 px-2.5 w-10 text-right" />
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 bg-white">
+                          {rows.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={cols.length + 2}
+                                className="py-4 text-center text-[11px] text-slate-400"
+                              >
+                                No line items added yet. Click &ldquo;Add Row&rdquo; above.
+                              </td>
+                            </tr>
+                          ) : (
+                            rows.map((row, rIdx) => (
+                              <tr key={rIdx} className="align-top">
+                                <td className="py-2 px-2.5 text-center font-mono text-[11px] text-slate-500 tabular-nums">
+                                  {rIdx + 1}
+                                </td>
+                                {cols.map((col) => {
+                                  const cVal = row.data?.[col.colKey];
+                                  return (
+                                    <td
+                                      key={col.colKey}
+                                      className="py-1.5 px-2 min-w-[120px]"
+                                    >
+                                      {col.colType === 'formula' ? (
+                                        <div
+                                          className={`px-2.5 py-1.5 rounded border border-slate-200 bg-slate-50 text-xs font-mono font-semibold text-slate-900 tabular-nums ${
+                                            TEXT_ALIGN_CLASS[col.align || 'right'] || 'text-right'
+                                          }`}
+                                          title={col.formulaExpression || ''}
+                                        >
+                                          {formatFormulaValue(cVal)}
+                                        </div>
+                                      ) : col.colType === 'select' ? (
+                                        <select
+                                          required={Boolean(col.required)}
+                                          value={String(cVal ?? '')}
+                                          onChange={(e) =>
+                                            handleChildCellChange(tbl, rIdx, col, e.target.value)
+                                          }
+                                          className="w-full px-2 py-1.5 text-xs rounded border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                                        >
+                                          <option value="">Select...</option>
+                                          {(col.options || []).map((opt) => (
+                                            <option key={opt} value={opt}>
+                                              {opt}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      ) : col.colType === 'lookup' ? (
+                                        <SearchableSelect
+                                          options={(
+                                            lookupOptionsMap[
+                                              getLookupCacheKey(
+                                                col.lookupConfig?.targetSource,
+                                                col.lookupConfig?.displayField
+                                              )
+                                            ] || []
+                                          ).map((o) => ({
+                                            value: o.value,
+                                            label: o.label,
+                                            subLabel: o.subLabel,
+                                          }))}
+                                          value={String(cVal ?? '')}
+                                          onChange={(nv) =>
+                                            handleChildCellChange(tbl, rIdx, col, nv)
+                                          }
+                                          required={Boolean(col.required)}
+                                          allowEmpty={!col.required}
+                                          placeholder={col.placeholder || `Select ${col.label}...`}
+                                        />
+                                      ) : (
+                                        <input
+                                          type={
+                                            col.colType === 'date'
+                                              ? 'date'
+                                              : col.colType === 'number' ||
+                                                col.colType === 'decimal' ||
+                                                col.colType === 'currency'
+                                              ? 'number'
+                                              : 'text'
+                                          }
+                                          step={
+                                            col.colType === 'number'
+                                              ? '1'
+                                              : col.colType === 'decimal'
+                                              ? '0.001'
+                                              : col.colType === 'currency'
+                                              ? '0.01'
+                                              : undefined
+                                          }
+                                          required={Boolean(col.required)}
+                                          value={String(cVal ?? '')}
+                                          onChange={(e) =>
+                                            handleChildCellChange(tbl, rIdx, col, e.target.value)
+                                          }
+                                          placeholder={col.placeholder || ''}
+                                          className={`w-full px-2 py-1.5 text-xs rounded border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-600 ${
+                                            col.colType === 'number' ||
+                                            col.colType === 'decimal' ||
+                                            col.colType === 'currency'
+                                              ? 'font-mono tabular-nums text-right'
+                                              : ''
+                                          }`}
+                                        />
+                                      )}
+                                    </td>
+                                  );
+                                })}
+                                <td className="py-2 px-2 text-right">
+                                  <button
+                                    type="button"
+                                    disabled={rows.length <= tbl.minRows}
+                                    onClick={() => handleRemoveChildRow(tbl, rIdx)}
+                                    title={
+                                      rows.length <= tbl.minRows
+                                        ? `Minimum ${tbl.minRows} row(s) required`
+                                        : 'Remove row'
+                                    }
+                                    className="p-1 text-slate-400 hover:text-red-700 disabled:opacity-30 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                        {hasFooterSum && rows.length > 0 && (
+                          <tfoot>
+                            <tr className="bg-slate-100 border-t border-slate-300 font-bold text-slate-900">
+                              <td className="py-2 px-2.5 text-[10px] uppercase text-slate-600 text-center">
+                                Sum
+                              </td>
+                              {cols.map((col) => {
+                                if (!col.sumInFooter) {
+                                  return <td key={col.colKey} className="py-2 px-2.5" />;
+                                }
+                                const sum = rows.reduce((acc, r) => {
+                                  const n = Number(r.data?.[col.colKey] ?? 0);
+                                  return Number.isFinite(n) ? acc + n : acc;
+                                }, 0);
+                                return (
+                                  <td
+                                    key={col.colKey}
+                                    className={`py-2 px-2.5 font-mono tabular-nums ${
+                                      TEXT_ALIGN_CLASS[col.align || 'right'] || 'text-right'
+                                    }`}
+                                  >
+                                    {col.colType === 'currency'
+                                      ? formatINRDecimals(sum)
+                                      : sum.toLocaleString('en-IN', { maximumFractionDigits: 3 })}
+                                  </td>
+                                );
+                              })}
+                              <td className="py-2 px-2.5" />
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                    </div>
+                  </div>
+                );
+              })}
+
               {archivedHistoricalEntries.length > 0 && (
                 <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
@@ -1290,7 +2264,7 @@ export function CustomModuleView({
                   {saving
                     ? 'Saving...'
                     : editingRecord
-                    ? `Save Changes`
+                    ? 'Save Changes'
                     : `Create ${moduleDef.name}`}
                 </button>
               </div>
@@ -1306,7 +2280,7 @@ export function CustomModuleView({
           onClick={() => setDetailRecord(null)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
+            className="bg-white border border-slate-200 rounded-xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
@@ -1364,12 +2338,17 @@ export function CustomModuleView({
 
             <div className="p-5 overflow-y-auto space-y-4">
               <div className="grid grid-cols-12 gap-3">
-                {activeFields.map((f) => {
+                {detailVisibleFields.map((f) => {
                   const spanCls = FORM_COL_SPAN_CLASS[f.colSpan] || 'col-span-12 sm:col-span-6';
                   const resolvedSub =
                     f.fieldType === 'lookup'
                       ? detailRecord.resolvedLookups?.[f.fieldKey]?.subLabel
                       : undefined;
+                  const attMeta =
+                    f.fieldType === 'attachment' ? detailRecord.attachments?.[f.fieldKey] : undefined;
+                  const rawAttId =
+                    f.fieldType === 'attachment' ? Number(detailRecord.data?.[f.fieldKey]) : 0;
+
                   return (
                     <div
                       key={f.fieldKey}
@@ -1378,9 +2357,26 @@ export function CustomModuleView({
                       <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
                         {f.label}
                       </div>
-                      <div className="mt-1 text-xs font-semibold text-slate-900 break-words tabular-nums">
-                        {formatCustomFieldDisplay(f, detailRecord, false)}
-                      </div>
+                      {f.fieldType === 'attachment' && (attMeta || (Number.isInteger(rawAttId) && rawAttId > 0)) ? (
+                        <div className="mt-1 flex items-center justify-between gap-2">
+                          <div className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1.5">
+                            <Paperclip className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                            <span className="truncate">{attMeta?.fileName || 'Attached File'}</span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={loadingPreviewId === (attMeta?.id || rawAttId)}
+                            onClick={() => handleOpenAttachmentPreview(attMeta?.id || rawAttId)}
+                            className="px-2 py-1 text-[11px] font-semibold rounded border border-slate-200 bg-white text-blue-700 hover:bg-blue-50 cursor-pointer shrink-0"
+                          >
+                            {loadingPreviewId === (attMeta?.id || rawAttId) ? 'Opening...' : 'Preview'}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-xs font-semibold text-slate-900 break-words tabular-nums">
+                          {formatCustomFieldDisplay(f, detailRecord, false)}
+                        </div>
+                      )}
                       {resolvedSub && (
                         <div className="mt-0.5 text-[11px] text-slate-500 truncate">
                           {resolvedSub}
@@ -1390,6 +2386,110 @@ export function CustomModuleView({
                   );
                 })}
               </div>
+
+              {/* Read-only Child Tables in Detail View */}
+              {activeChildTables.map((tbl) => {
+                const rows = detailRecord.childRows?.[tbl.tableKey] || [];
+                const cols = tbl.columns || [];
+                if (!tbl.showInEntry && rows.length === 0) return null;
+                if (cols.length === 0) return null;
+                const hasFooterSum = cols.some((c) => c.sumInFooter);
+
+                return (
+                  <div
+                    key={tbl.tableKey}
+                    className="rounded-lg border border-slate-200 overflow-hidden"
+                  >
+                    <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-900">
+                      {tbl.title}
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                            <th className="py-2 px-3 w-8">#</th>
+                            {cols.map((col) => (
+                              <th
+                                key={col.colKey}
+                                className={`py-2 px-3 whitespace-nowrap ${
+                                  TEXT_ALIGN_CLASS[col.align || 'left'] || 'text-left'
+                                }`}
+                              >
+                                {col.label}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {rows.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={cols.length + 1}
+                                className="py-4 text-center text-slate-400"
+                              >
+                                No line items recorded.
+                              </td>
+                            </tr>
+                          ) : (
+                            rows.map((r, rIdx) => (
+                              <tr key={rIdx}>
+                                <td className="py-2 px-3 font-mono text-slate-500 tabular-nums">
+                                  {rIdx + 1}
+                                </td>
+                                {cols.map((col) => (
+                                  <td
+                                    key={col.colKey}
+                                    className={`py-2 px-3 tabular-nums text-slate-900 ${
+                                      TEXT_ALIGN_CLASS[col.align || 'left'] || 'text-left'
+                                    } ${
+                                      col.colType === 'currency' ||
+                                      col.colType === 'number' ||
+                                      col.colType === 'decimal' ||
+                                      col.colType === 'formula'
+                                        ? 'font-mono'
+                                        : ''
+                                    }`}
+                                  >
+                                    {formatChildCellDisplay(col, r.data?.[col.colKey], lookupOptionsMap)}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                        {hasFooterSum && rows.length > 0 && (
+                          <tfoot>
+                            <tr className="bg-slate-50 border-t border-slate-300 font-bold text-slate-900">
+                              <td className="py-2 px-3 text-[10px] uppercase text-slate-600">Total</td>
+                              {cols.map((col) => {
+                                if (!col.sumInFooter) {
+                                  return <td key={col.colKey} className="py-2 px-3" />;
+                                }
+                                const sum = rows.reduce((acc, r) => {
+                                  const n = Number(r.data?.[col.colKey] ?? 0);
+                                  return Number.isFinite(n) ? acc + n : acc;
+                                }, 0);
+                                return (
+                                  <td
+                                    key={col.colKey}
+                                    className={`py-2 px-3 font-mono tabular-nums ${
+                                      TEXT_ALIGN_CLASS[col.align || 'right'] || 'text-right'
+                                    }`}
+                                  >
+                                    {col.colType === 'currency'
+                                      ? formatINRDecimals(sum)
+                                      : sum.toLocaleString('en-IN', { maximumFractionDigits: 3 })}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          </tfoot>
+                        )}
+                      </table>
+                    </div>
+                  </div>
+                );
+              })}
 
               {detailHistoricalEntries.length > 0 && (
                 <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50 space-y-2">
@@ -1421,7 +2521,7 @@ export function CustomModuleView({
                   {moduleDef.name} Print &amp; PDF Preview ({printRecord.recordNumber})
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  All linked fields resolve to human-readable business names.
+                  All linked fields, calculated totals, and line-item tables are included cleanly.
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1443,6 +2543,7 @@ export function CustomModuleView({
                       companyPhone: company?.phone,
                       refBadge: printRecord.recordNumber,
                       values: buildPrintValues(printRecord),
+                      childTables: buildPrintChildTables(printRecord),
                       printConfig: printLayoutConfig,
                       fileName: `${moduleDef.moduleKey}_${printRecord.recordNumber.replace(
                         /[^a-zA-Z0-9_-]/g,
@@ -1480,7 +2581,64 @@ export function CustomModuleView({
                 logoUrl={branding.logoUrl}
                 signatureUrl={branding.signatureUrl}
                 values={buildPrintValues(printRecord)}
+                childTables={buildPrintChildTables(printRecord)}
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Attachment Preview Modal */}
+      {previewAttachment && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/75 flex items-center justify-center p-4 no-print"
+          onClick={() => setPreviewAttachment(null)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-slate-900 truncate">
+                  {previewAttachment.fileName}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {previewAttachment.mimeType} · {formatFileSize(previewAttachment.sizeBytes)}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={previewAttachment.dataUrl}
+                  download={previewAttachment.fileName}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAttachment(null)}
+                  className="p-1.5 text-slate-500 hover:bg-slate-200/60 rounded cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-4 bg-slate-100 flex-1 overflow-auto flex items-center justify-center">
+              {previewAttachment.mimeType === 'application/pdf' ? (
+                <iframe
+                  src={previewAttachment.dataUrl}
+                  title={previewAttachment.fileName}
+                  className="w-full h-[70vh] rounded border border-slate-200 bg-white"
+                />
+              ) : (
+                <img
+                  src={previewAttachment.dataUrl}
+                  alt={previewAttachment.fileName}
+                  className="max-h-[72vh] max-w-full object-contain rounded border border-slate-200 bg-white"
+                />
+              )}
             </div>
           </div>
         </div>

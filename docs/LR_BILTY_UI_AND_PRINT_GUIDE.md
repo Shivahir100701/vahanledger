@@ -21,3 +21,6 @@
 ## Print & Preview Compatibility
 - `mode="print"` never renders interactive controls or `.no-print` Quick Add buttons.
 - Honors `PrintLayoutConfig` settings (`borderColor`, `accentColor`, `fontFamily`, `fontSizePt`, `paddingPx`, `showLogo`, `showJurisdictionHeader`, `showReceiverSign`, `showSignature`, `headerSubtitle`, `footerNote`) configured in **Settings → Form Configuration**.
+- **Batch Print LRs & Multi-Page PDF**: `LrBatchPrintAndQrModal` reuses `DynamicPrintDocument` / `PhysicalLrSheet` (one LR per page with copy type selector) and `downloadBatchLrsPdf` (`src/lib/loading-pdf.ts`), rendering custom fields and cloud company logo/signature across every page.
+- **Barcode List**: Renders printable Code128B SVG barcodes and QR codes (`src/lib/lr-barcode.ts`) paired with LR No., Date, Vehicle, Consignor/Consignee, Route, and Net Weight for physical file and POD tracking.
+

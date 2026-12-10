@@ -5,12 +5,15 @@ export function LoginScreen() {
   const { signInWithGoogle, loading, authError } = useAuth();
 
   return (
-    <div className="min-h-screen bg-slate-50 grid grid-cols-1 lg:grid-cols-12">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 grid grid-cols-1 lg:grid-cols-12">
       {/* Left Enterprise Overview Column */}
-      <div className="lg:col-span-7 bg-slate-900 text-slate-100 p-8 lg:p-14 flex flex-col justify-between">
+      <div className="lg:col-span-7 bg-slate-900 dark:bg-slate-950 text-slate-100 p-8 lg:p-14 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-slate-800">
         <div>
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-blue-600 flex items-center justify-center text-white">
+            <div
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-white"
+              style={{ backgroundColor: 'var(--vl-accent)' }}
+            >
               <Truck className="w-5 h-5" />
             </div>
             <span className="font-display text-xl font-bold tracking-tight text-white">
@@ -83,16 +86,16 @@ export function LoginScreen() {
       </div>
 
       {/* Right Sign-In Column */}
-      <div className="lg:col-span-5 flex items-center justify-center p-8 lg:p-14 bg-white">
+      <div className="lg:col-span-5 flex items-center justify-center p-8 lg:p-14 bg-white dark:bg-slate-900">
         <div className="w-full max-w-sm">
-          <h2 className="font-display text-2xl font-bold text-slate-900">Sign in to workspace</h2>
-          <p className="mt-2 text-sm text-slate-600">
+          <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">Sign in to workspace</h2>
+          <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
             Authenticate with your authorized Google account to access your transport company ledger
             and fleet operations.
           </p>
 
           {authError && (
-            <div className="mt-5 p-3.5 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700 leading-relaxed">
+            <div className="mt-5 p-3.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-xs text-red-700 dark:text-red-300 leading-relaxed">
               {authError}
             </div>
           )}
@@ -101,14 +104,15 @@ export function LoginScreen() {
             type="button"
             disabled={loading}
             onClick={signInWithGoogle}
-            className="mt-6 w-full flex items-center justify-center gap-3 px-4 py-3 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+            className="mt-6 w-full flex items-center justify-center gap-3 px-4 py-3 rounded-lg disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer"
+            style={{ backgroundColor: 'var(--vl-accent)' }}
           >
             <span>{loading ? 'Verifying session...' : 'Continue with Google'}</span>
             {!loading && <ArrowRight className="w-4 h-4" />}
           </button>
 
-          <div className="mt-8 pt-6 border-t border-slate-200 space-y-2 text-xs text-slate-500">
-            <p className="font-medium text-slate-700">Enterprise Security Controls</p>
+          <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs text-slate-500 dark:text-slate-400">
+            <p className="font-medium text-slate-700 dark:text-slate-300">Enterprise Security Controls</p>
             <p>
               Sessions are verified server-side on every API request. All master changes, role
               updates, and operational entries are recorded in the tenant audit trail.

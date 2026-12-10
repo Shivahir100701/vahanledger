@@ -1,17 +1,129 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
     --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Semantic canvas & surface tokens */
+    --vl-canvas: #f8fafc;
+    --vl-surface: #ffffff;
+    --vl-surface-subtle: #f1f5f9;
+    --vl-border: #e2e8f0;
+    --vl-text: #0f172a;
+    --vl-text-muted: #64748b;
+
+    /* Default accent: Ocean Cobalt */
+    --vl-accent: #1d4ed8;
+    --vl-accent-hover: #1e40af;
+    --vl-accent-soft: #eff6ff;
+    --vl-accent-text: #1d4ed8;
+    --vl-accent-border: #bfdbfe;
+    --vl-hero-from: #0f172a;
+    --vl-hero-via: #172554;
+    --vl-hero-to: #1e3a8a;
+  }
+
+  .dark {
+    --vl-canvas: #090d16;
+    --vl-surface: #111827;
+    --vl-surface-subtle: #1e293b;
+    --vl-border: #1f2937;
+    --vl-text: #f1f5f9;
+    --vl-text-muted: #94a3b8;
+
+    --vl-accent: #2563eb;
+    --vl-accent-hover: #3b82f6;
+    --vl-accent-soft: rgba(37, 99, 235, 0.16);
+    --vl-accent-text: #93c5fd;
+    --vl-accent-border: rgba(59, 130, 246, 0.35);
+    --vl-hero-from: #0b1120;
+    --vl-hero-via: #111c3a;
+    --vl-hero-to: #172554;
+  }
+
+  /* Accent Theme: Emerald Highway */
+  :root[data-accent='emerald'] {
+    --vl-accent: #047857;
+    --vl-accent-hover: #065f46;
+    --vl-accent-soft: #ecfdf5;
+    --vl-accent-text: #047857;
+    --vl-accent-border: #a7f3d0;
+    --vl-hero-from: #091815;
+    --vl-hero-via: #064e3b;
+    --vl-hero-to: #0f766e;
+  }
+  .dark[data-accent='emerald'] {
+    --vl-accent: #059669;
+    --vl-accent-hover: #10b981;
+    --vl-accent-soft: rgba(16, 185, 129, 0.16);
+    --vl-accent-text: #6ee7b7;
+    --vl-accent-border: rgba(16, 185, 129, 0.35);
+    --vl-hero-from: #071311;
+    --vl-hero-via: #052e26;
+    --vl-hero-to: #064e3b;
+  }
+
+  /* Accent Theme: Executive Indigo */
+  :root[data-accent='indigo'] {
+    --vl-accent: #4338ca;
+    --vl-accent-hover: #3730a3;
+    --vl-accent-soft: #eef2ff;
+    --vl-accent-text: #4338ca;
+    --vl-accent-border: #c7d2fe;
+    --vl-hero-from: #0f172a;
+    --vl-hero-via: #1e1b4b;
+    --vl-hero-to: #312e81;
+  }
+  .dark[data-accent='indigo'] {
+    --vl-accent: #4f46e5;
+    --vl-accent-hover: #6366f1;
+    --vl-accent-soft: rgba(99, 102, 241, 0.18);
+    --vl-accent-text: #a5b4fc;
+    --vl-accent-border: rgba(99, 102, 241, 0.35);
+    --vl-hero-from: #0b0f1e;
+    --vl-hero-via: #17143b;
+    --vl-hero-to: #262262;
+  }
+
+  /* Accent Theme: Warm Amber Logistics */
+  :root[data-accent='amber'] {
+    --vl-canvas: #fafaf9;
+    --vl-accent: #b45309;
+    --vl-accent-hover: #92400e;
+    --vl-accent-soft: #fffbeb;
+    --vl-accent-text: #b45309;
+    --vl-accent-border: #fde68a;
+    --vl-hero-from: #1c1917;
+    --vl-hero-via: #451a03;
+    --vl-hero-to: #78350f;
+  }
+  .dark[data-accent='amber'] {
+    --vl-canvas: #0c0a09;
+    --vl-surface: #171412;
+    --vl-surface-subtle: #241f1c;
+    --vl-border: #292524;
+    --vl-accent: #d97706;
+    --vl-accent-hover: #f59e0b;
+    --vl-accent-soft: rgba(217, 119, 6, 0.16);
+    --vl-accent-text: #fcd34d;
+    --vl-accent-border: rgba(245, 158, 11, 0.35);
+    --vl-hero-from: #14110f;
+    --vl-hero-via: #2a1808;
+    --vl-hero-to: #451a03;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: var(--vl-canvas);
+    color: var(--vl-text);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .dark body {
+    letter-spacing: 0.005em;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -20,6 +132,25 @@
 
   .font-mono, .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Compact density adjustments for high-throughput registers */
+:root[data-density='compact'] table th,
+:root[data-density='compact'] table td {
+  padding-top: 0.375rem;
+  padding-bottom: 0.375rem;
+}
+
+:root[data-density='compact'] main {
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
@@ -36,6 +167,7 @@
   }
   body {
     background: #ffffff !important;
+    color: #0f172a !important;
     print-color-adjust: exact;
     -webkit-print-color-adjust: exact;
   }

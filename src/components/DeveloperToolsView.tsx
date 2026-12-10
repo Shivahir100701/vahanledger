@@ -3,26 +3,32 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
+  BarChart3,
   Blocks,
+  Calculator,
   Check,
   Copy,
   Download,
   Edit3,
   Eye,
-  EyeOff,
   FileJson,
+  GitBranch,
   Link2,
+  Paperclip,
   Plus,
   Power,
   RotateCcw,
   Save,
   Search,
   ShieldCheck,
+  Sliders,
   Sparkles,
+  Table2,
   Trash2,
   Upload,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -34,21 +40,37 @@ import {
   CUSTOM_FIELD_TYPE_META,
   CUSTOM_MODULE_ICON_OPTIONS,
   CUSTOM_SIDEBAR_GROUPS,
+  CustomChildColType,
+  CustomChildTableColumn,
   CustomFieldType,
   CustomModuleBlueprintJson,
+  CustomModuleChildTableDef,
   CustomModuleDef,
   CustomModuleEmployeePermRow,
   CustomModuleFieldDef,
   CustomModuleStatus,
   CustomSidebarGroup,
+  FieldVisibilityConfig,
   formatCustomRecordNumber,
   LookupSourceOptionMeta,
   LookupTargetSource,
   TRANSPORT_STARTER_TEMPLATES,
+  VisibilityOperator,
+  VisibilityRule,
 } from '../shared/dev-tools-types';
+import {
+  BUILTIN_FORMULA_HELPERS,
+  validateFormulaSyntax,
+} from '../shared/formula-engine';
+import { isVisualHelperFieldType } from '../shared/form-config-types';
 import { ConfirmModal } from './ConfirmModal';
+import { ExistingModuleCustomizerPanel } from './ExistingModuleCustomizerPanel';
+import { ApprovalWorkflowsPanel } from './ApprovalWorkflowsPanel';
+import { AutomationRulesPanel } from './AutomationRulesPanel';
+import { CrossModuleReportsView } from './CrossModuleReportsView';
 
-type BuilderSubTab = 'fields' | 'settings' | 'permissions';
+type WorkspaceMode = 'custom' | 'builtin' | 'approvals' | 'automations' | 'reports';
+type BuilderSubTab = 'fields' | 'childTables' | 'settings' | 'permissions';
 
 interface FieldDraft {
   id?: number;
@@ -58,6 +80,10 @@ interface FieldDraft {
   placeholder: string;
   defaultValue: string;
   required: boolean;
+  isUnique: boolean;
+  formulaExpression: string;
+  visibilityMatch: 'all' | 'any';
+  visibilityRules: VisibilityRule[];
   colSpan: 3 | 4 | 6 | 8 | 12;
   align: 'left' | 'center' | 'right';
   optionsText: string;
@@ -70,6 +96,32 @@ interface FieldDraft {
   showInCsv: boolean;
 }
 
+interface ChildColDraft {
+  colKey: string;
+  label: string;
+  colType: CustomChildColType;
+  required: boolean;
+  align: 'left' | 'center' | 'right';
+  optionsText: string;
+  targetSource: string;
+  displayField: string;
+  formulaExpression: string;
+  sumInFooter: boolean;
+  placeholder: string;
+}
+
+interface ChildTableDraft {
+  id?: number;
+  title: string;
+  tableKey: string;
+  description: string;
+  minRows: number;
+  maxRows: number;
+  showInEntry: boolean;
+  showInPrint: boolean;
+  columns: ChildColDraft[];
+}
+
 const EMPTY_FIELD_DRAFT: FieldDraft = {
   label: '',
   fieldKey: '',
@@ -77,6 +129,10 @@ const EMPTY_FIELD_DRAFT: FieldDraft = {
   placeholder: '',
   defaultValue: '',
   required: false,
+  isUnique: false,
+  formulaExpression: '',
+  visibilityMatch: 'all',
+  visibilityRules: [],
   colSpan: 6,
   align: 'left',
   optionsText: '',
@@ -89,15 +145,55 @@ const EMPTY_FIELD_DRAFT: FieldDraft = {
   showInCsv: true,
 };
 
+const CHILD_COL_TYPE_OPTIONS: Array<{ type: CustomChildColType; label: string }> = [
+  { type: 'text', label: 'Text' },
+  { type: 'number', label: 'Whole Number' },
+  { type: 'decimal', label: 'Decimal' },
+  { type: 'currency', label: 'Currency (₹)' },
+  { type: 'date', label: 'Date' },
+  { type: 'select', label: 'Dropdown' },
+  { type: 'lookup', label: 'Lookup' },
+  { type: 'formula', label: 'Row Formula' },
+];
+
+const VISIBILITY_OPERATORS: Array<{ value: VisibilityOperator; label: string; needsVal: boolean }> = [
+  { value: 'equals', label: 'Equals', needsVal: true },
+  { value: 'not_equals', label: 'Does not equal', needsVal: true },
+  { value: 'contains', label: 'Contains text', needsVal: true },
+  { value: 'is_not_empty', label: 'Has any value', needsVal: false },
+  { value: 'is_empty', label: 'Is empty', needsVal: false },
+  { value: 'gt', label: 'Greater than (>)', needsVal: true },
+  { value: 'lt', label: 'Less than (<)', needsVal: true },
+];
+
+function createEmptyChildCol(): ChildColDraft {
+  return {
+    colKey: '',
+    label: '',
+    colType: 'text',
+    required: false,
+    align: 'left',
+    optionsText: '',
+    targetSource: 'vehicles',
+    displayField: 'registrationNumber',
+    formulaExpression: '',
+    sumInFooter: false,
+    placeholder: '',
+  };
+}
+
 export function DeveloperToolsView({
   onOpenCustomModule,
+  onNavigate,
 }: {
   onOpenCustomModule?: (moduleKey: string) => void;
+  onNavigate?: (tab: string) => void;
 }) {
   const { erp } = useAuth();
   const { refreshAccessibleModules } = useCustomModules();
   const isOwner = isCompanyOwnerRole(erp?.activeRole, erp?.user.isSuperAdmin);
 
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('builtin');
   const [modules, setModules] = useState<CustomModuleDef[]>([]);
   const [lookupSources, setLookupSources] = useState<LookupSourceOptionMeta[]>([]);
   const [loading, setLoading] = useState(true);
@@ -146,6 +242,21 @@ export function DeveloperToolsView({
   const [fieldDraft, setFieldDraft] = useState<FieldDraft>(EMPTY_FIELD_DRAFT);
   const [showArchivedFields, setShowArchivedFields] = useState(false);
   const [archiveConfirmField, setArchiveConfirmField] = useState<CustomModuleFieldDef | null>(null);
+
+  // Child Table Designer Modal
+  const [childTableModalOpen, setChildTableModalOpen] = useState(false);
+  const [childTableDraft, setChildTableDraft] = useState<ChildTableDraft>({
+    title: '',
+    tableKey: '',
+    description: '',
+    minRows: 1,
+    maxRows: 50,
+    showInEntry: true,
+    showInPrint: true,
+    columns: [createEmptyChildCol()],
+  });
+  const [showArchivedTables, setShowArchivedTables] = useState(false);
+  const [archiveConfirmTable, setArchiveConfirmTable] = useState<CustomModuleChildTableDef | null>(null);
 
   // Permissions State
   const [permRows, setPermRows] = useState<CustomModuleEmployeePermRow[]>([]);
@@ -408,7 +519,7 @@ export function DeveloperToolsView({
       setSelectedModuleId(created.id);
       setBanner({
         type: 'ok',
-        text: `Imported module "${created.name}" (${created.fields.length} fields).`,
+        text: `Imported module "${created.name}" (${created.fields.length} fields, ${created.childTables?.length || 0} child tables).`,
       });
     } catch (err: any) {
       setBanner({
@@ -442,6 +553,10 @@ export function DeveloperToolsView({
       placeholder: f.placeholder || '',
       defaultValue: f.defaultValue || '',
       required: f.required,
+      isUnique: Boolean(f.isUnique),
+      formulaExpression: f.formulaExpression || '',
+      visibilityMatch: f.visibilityRules?.match || 'all',
+      visibilityRules: f.visibilityRules?.rules ? [...f.visibilityRules.rules] : [],
       colSpan: ([3, 4, 6, 8, 12].includes(f.colSpan) ? f.colSpan : 6) as 3 | 4 | 6 | 8 | 12,
       align: f.align || 'left',
       optionsText: (f.options || []).join('\n'),
@@ -464,21 +579,58 @@ export function DeveloperToolsView({
       setBusyAction(true);
       setBanner(null);
 
-      const options =
-        fieldDraft.fieldType === 'select'
-          ? fieldDraft.optionsText
-              .split(/[\n,]+/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
+      const isChoiceType =
+        fieldDraft.fieldType === 'select' ||
+        fieldDraft.fieldType === 'multiselect' ||
+        fieldDraft.fieldType === 'radio';
+      const isNonInput =
+        fieldDraft.fieldType === 'formula' ||
+        fieldDraft.fieldType === 'autonumber' ||
+        isVisualHelperFieldType(fieldDraft.fieldType);
+
+      const options = isChoiceType
+        ? fieldDraft.optionsText
+            .split(/[\n,]+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      const cleanVisibilityRules: FieldVisibilityConfig | null =
+        fieldDraft.visibilityRules.filter((r) => r.fieldKey && r.operator).length > 0
+          ? {
+              match: fieldDraft.visibilityMatch,
+              rules: fieldDraft.visibilityRules
+                .filter((r) => r.fieldKey && r.operator)
+                .map((r) => ({
+                  fieldKey: r.fieldKey,
+                  operator: r.operator,
+                  value: r.value ?? '',
+                })),
+            }
+          : null;
 
       const payload = {
         fieldKey: fieldDraft.fieldKey || undefined,
         label: fieldDraft.label,
         fieldType: fieldDraft.fieldType,
         placeholder: fieldDraft.placeholder || null,
-        defaultValue: fieldDraft.defaultValue || null,
-        required: fieldDraft.required,
+        defaultValue:
+          fieldDraft.fieldType === 'formula' ||
+          fieldDraft.fieldType === 'attachment' ||
+          fieldDraft.fieldType === 'autonumber' ||
+          (isVisualHelperFieldType(fieldDraft.fieldType) && fieldDraft.fieldType !== 'info_note')
+            ? null
+            : fieldDraft.defaultValue || null,
+        required: isNonInput ? false : fieldDraft.required,
+        isUnique:
+          isNonInput ||
+          fieldDraft.fieldType === 'attachment' ||
+          fieldDraft.fieldType === 'checkbox'
+            ? false
+            : fieldDraft.isUnique,
+        formulaExpression:
+          fieldDraft.fieldType === 'formula' ? fieldDraft.formulaExpression.trim() : null,
+        visibilityRules: cleanVisibilityRules,
         colSpan: fieldDraft.colSpan,
         align: fieldDraft.align,
         options,
@@ -493,9 +645,9 @@ export function DeveloperToolsView({
               }
             : null,
         showInEntry: fieldDraft.showInEntry,
-        showInList: fieldDraft.showInList,
+        showInList: isVisualHelperFieldType(fieldDraft.fieldType) ? false : fieldDraft.showInList,
         showInPrint: fieldDraft.showInPrint,
-        showInCsv: fieldDraft.showInCsv,
+        showInCsv: isVisualHelperFieldType(fieldDraft.fieldType) ? false : fieldDraft.showInCsv,
       };
 
       if (fieldDraft.id) {
@@ -582,6 +734,9 @@ export function DeveloperToolsView({
           placeholder: f.placeholder,
           defaultValue: f.defaultValue,
           required: f.required,
+          isUnique: Boolean(f.isUnique),
+          formulaExpression: f.formulaExpression,
+          visibilityRules: f.visibilityRules,
           colSpan: f.colSpan,
           align: f.align,
           options: f.options,
@@ -597,6 +752,173 @@ export function DeveloperToolsView({
       setBanner({ type: 'ok', text: `Restored field "${f.label}" to active status.` });
     } catch (err: any) {
       setBanner({ type: 'err', text: err?.message || 'Failed to restore field' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  // ==================== CHILD TABLE DESIGNER HANDLERS ====================
+  const openAddChildTable = () => {
+    setChildTableDraft({
+      title: '',
+      tableKey: '',
+      description: '',
+      minRows: 1,
+      maxRows: 50,
+      showInEntry: true,
+      showInPrint: true,
+      columns: [createEmptyChildCol()],
+    });
+    setChildTableModalOpen(true);
+  };
+
+  const openEditChildTable = (tbl: CustomModuleChildTableDef) => {
+    setChildTableDraft({
+      id: tbl.id,
+      title: tbl.title,
+      tableKey: tbl.tableKey,
+      description: tbl.description || '',
+      minRows: tbl.minRows,
+      maxRows: tbl.maxRows,
+      showInEntry: tbl.showInEntry,
+      showInPrint: tbl.showInPrint,
+      columns: (tbl.columns || []).map((c) => ({
+        colKey: c.colKey,
+        label: c.label,
+        colType: c.colType,
+        required: Boolean(c.required),
+        align: c.align || 'left',
+        optionsText: (c.options || []).join(', '),
+        targetSource: c.lookupConfig?.targetSource || 'vehicles',
+        displayField: c.lookupConfig?.displayField || 'registrationNumber',
+        formulaExpression: c.formulaExpression || '',
+        sumInFooter: Boolean(c.sumInFooter),
+        placeholder: c.placeholder || '',
+      })),
+    });
+    setChildTableModalOpen(true);
+  };
+
+  const handleSaveChildTable = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedModule) return;
+    try {
+      setBusyAction(true);
+      setBanner(null);
+
+      const columnsPayload: Partial<CustomChildTableColumn>[] = childTableDraft.columns.map((c) => ({
+        colKey: c.colKey || undefined,
+        label: c.label.trim(),
+        colType: c.colType,
+        required: c.colType === 'formula' ? false : c.required,
+        align: c.align,
+        options:
+          c.colType === 'select'
+            ? c.optionsText
+                .split(/[\n,]+/)
+                .map((x) => x.trim())
+                .filter(Boolean)
+            : [],
+        lookupConfig:
+          c.colType === 'lookup'
+            ? {
+                targetSource: c.targetSource as LookupTargetSource,
+                displayField: c.displayField,
+                autoFillRules: [],
+              }
+            : null,
+        formulaExpression: c.colType === 'formula' ? c.formulaExpression.trim() : null,
+        sumInFooter:
+          c.colType === 'number' ||
+          c.colType === 'decimal' ||
+          c.colType === 'currency' ||
+          c.colType === 'formula'
+            ? c.sumInFooter
+            : false,
+        placeholder: c.placeholder.trim() || null,
+      }));
+
+      const payload = {
+        tableKey: childTableDraft.tableKey || undefined,
+        title: childTableDraft.title.trim(),
+        description: childTableDraft.description.trim() || null,
+        minRows: Number(childTableDraft.minRows) || 0,
+        maxRows: Math.max(1, Number(childTableDraft.maxRows) || 50),
+        showInEntry: childTableDraft.showInEntry,
+        showInPrint: childTableDraft.showInPrint,
+        columns: columnsPayload,
+      };
+
+      if (childTableDraft.id) {
+        await apiRequest(
+          `/api/dev-tools/modules/${selectedModule.id}/child-tables/${childTableDraft.id}`,
+          { method: 'PUT', body: payload }
+        );
+      } else {
+        await apiRequest(`/api/dev-tools/modules/${selectedModule.id}/child-tables`, {
+          method: 'POST',
+          body: payload,
+        });
+      }
+
+      setChildTableModalOpen(false);
+      await Promise.all([loadAll(), refreshAccessibleModules()]);
+      setBanner({
+        type: 'ok',
+        text: `Saved child table "${childTableDraft.title}" in "${selectedModule.name}".`,
+      });
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err?.message || 'Failed to save child table.' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleArchiveOrDeleteChildTable = async () => {
+    if (!selectedModule || !archiveConfirmTable) return;
+    try {
+      setBusyAction(true);
+      const res = await apiRequest<{ mode: 'archived' | 'deleted' }>(
+        `/api/dev-tools/modules/${selectedModule.id}/child-tables/${archiveConfirmTable.id}`,
+        { method: 'DELETE' }
+      );
+      setArchiveConfirmTable(null);
+      await Promise.all([loadAll(), refreshAccessibleModules()]);
+      setBanner({
+        type: 'ok',
+        text:
+          res.mode === 'archived'
+            ? `Child table "${archiveConfirmTable.title}" was archived so saved sub-rows remain intact.`
+            : `Unused child table "${archiveConfirmTable.title}" deleted.`,
+      });
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err?.message || 'Failed to archive child table.' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRestoreChildTable = async (tbl: CustomModuleChildTableDef) => {
+    if (!selectedModule) return;
+    try {
+      setBusyAction(true);
+      await apiRequest(`/api/dev-tools/modules/${selectedModule.id}/child-tables/${tbl.id}`, {
+        method: 'PUT',
+        body: {
+          title: tbl.title,
+          description: tbl.description,
+          minRows: tbl.minRows,
+          maxRows: tbl.maxRows,
+          showInEntry: tbl.showInEntry,
+          showInPrint: tbl.showInPrint,
+          columns: tbl.columns,
+          status: 'active',
+        },
+      });
+      await Promise.all([loadAll(), refreshAccessibleModules()]);
+      setBanner({ type: 'ok', text: `Restored child table "${tbl.title}" to active.` });
+    } catch (err: any) {
+      setBanner({ type: 'err', text: err?.message || 'Failed to restore child table.' });
     } finally {
       setBusyAction(false);
     }
@@ -620,6 +942,7 @@ export function DeveloperToolsView({
           next.canDelete = false;
           next.canPrint = false;
           next.canExport = false;
+          next.canUploadAttachments = false;
         }
         return next;
       })
@@ -632,15 +955,51 @@ export function DeveloperToolsView({
       prev.map((r) => {
         if (r.userId !== userId) return r;
         if (preset === 'none') {
-          return { ...r, canView: false, canCreate: false, canEdit: false, canDelete: false, canPrint: false, canExport: false };
+          return {
+            ...r,
+            canView: false,
+            canCreate: false,
+            canEdit: false,
+            canDelete: false,
+            canPrint: false,
+            canExport: false,
+            canUploadAttachments: false,
+          };
         }
         if (preset === 'view') {
-          return { ...r, canView: true, canCreate: false, canEdit: false, canDelete: false, canPrint: true, canExport: false };
+          return {
+            ...r,
+            canView: true,
+            canCreate: false,
+            canEdit: false,
+            canDelete: false,
+            canPrint: true,
+            canExport: false,
+            canUploadAttachments: false,
+          };
         }
         if (preset === 'entry') {
-          return { ...r, canView: true, canCreate: true, canEdit: true, canDelete: false, canPrint: true, canExport: true };
+          return {
+            ...r,
+            canView: true,
+            canCreate: true,
+            canEdit: true,
+            canDelete: false,
+            canPrint: true,
+            canExport: true,
+            canUploadAttachments: true,
+          };
         }
-        return { ...r, canView: true, canCreate: true, canEdit: true, canDelete: true, canPrint: true, canExport: true };
+        return {
+          ...r,
+          canView: true,
+          canCreate: true,
+          canEdit: true,
+          canDelete: true,
+          canPrint: true,
+          canExport: true,
+          canUploadAttachments: true,
+        };
       })
     );
   };
@@ -661,6 +1020,7 @@ export function DeveloperToolsView({
             canDelete: r.canDelete,
             canPrint: r.canPrint,
             canExport: r.canExport,
+            canUploadAttachments: Boolean(r.canUploadAttachments),
           })),
         },
       });
@@ -687,73 +1047,184 @@ export function DeveloperToolsView({
     (f) => f.status === 'active' && f.fieldKey !== fieldDraft.fieldKey
   );
 
+  const activeModuleChildTables = (selectedModule?.childTables || []).filter(
+    (t) => t.status === 'active'
+  );
+  const visibleChildTables = (selectedModule?.childTables || [])
+    .filter((t) => (showArchivedTables ? true : t.status === 'active'))
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
   const visibleModuleFields = (selectedModule?.fields || [])
     .filter((f) => (showArchivedFields ? true : f.status === 'active'))
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
+  const parentFormulaValidation = useMemo(() => {
+    if (fieldDraft.fieldType !== 'formula') return null;
+    if (!fieldDraft.formulaExpression.trim()) return null;
+    const allowedFieldKeys = (selectedModule?.fields || [])
+      .filter((f) => f.status === 'active' && f.fieldKey !== fieldDraft.fieldKey)
+      .map((f) => f.fieldKey);
+    return validateFormulaSyntax(fieldDraft.formulaExpression, {
+      scope: 'parent',
+      allowedFieldKeys,
+      childTables: activeModuleChildTables.map((t) => ({
+        tableKey: t.tableKey,
+        columns: (t.columns || []).map((c) => ({ colKey: c.colKey })),
+      })),
+    });
+  }, [fieldDraft.fieldType, fieldDraft.formulaExpression, fieldDraft.fieldKey, selectedModule, activeModuleChildTables]);
+
   return (
     <div className="space-y-5 max-w-[1380px]">
-      {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="font-display text-2xl font-bold text-slate-900">
-              Developer Tools — Custom Module Builder
-            </h1>
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-blue-700">
-              Owner Workspace
-            </span>
+      {/* Unified Customization Studio Header & Clean Mode Navigation */}
+      <div className="bg-white rounded-xl border border-slate-200 px-5 py-4 space-y-3.5">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <h1 className="font-display text-xl font-bold text-slate-900 tracking-tight">
+                Customization Studio
+              </h1>
+              <span className="text-[11px] font-medium text-slate-400">
+                · {erp?.activeCompany.name}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {workspaceMode === 'builtin'
+                ? 'Customize forms, custom fields, Smart Auto-Fetch, list columns, and print layouts for all 16 ERP modules.'
+                : workspaceMode === 'custom'
+                ? 'Build standalone custom modules with child tables, formulas, attachments, and per-employee permissions.'
+                : workspaceMode === 'approvals'
+                ? 'Configure approval gates for high-value transactions and custom modules.'
+                : workspaceMode === 'automations'
+                ? 'Set up controlled When → If → Then automation rules with built-in accounting safety.'
+                : 'Design custom reports, route benchmarks, and pinned KPI cards across all ERP modules.'}
+            </p>
           </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Create no-code ERP modules for {erp?.activeCompany.name}, map linked masters with auto-fill, and grant per-employee permissions without altering built-in ERP registers.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {workspaceMode === 'custom' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setImportOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Import JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openTemplateCreator}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-200 bg-blue-50 text-blue-800 hover:bg-blue-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>From Template</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={openBlankCreator}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New Custom Module</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Clean Underline Primary Tabs (Zero Cramped Scrolling) */}
+        <div className="flex flex-wrap items-center gap-1 border-t border-slate-100 pt-2.5">
           <button
             type="button"
-            onClick={() => setImportOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            onClick={() => setWorkspaceMode('builtin')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              workspaceMode === 'builtin'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
           >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Import Blueprint</span>
+            <Sliders className="w-3.5 h-3.5" />
+            <span>ERP Forms &amp; Fields</span>
           </button>
           <button
             type="button"
-            onClick={openTemplateCreator}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-300 bg-blue-50 text-blue-800 hover:bg-blue-100 cursor-pointer"
+            onClick={() => setWorkspaceMode('custom')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              workspaceMode === 'custom'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
           >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>From Transport Template</span>
+            <Blocks className="w-3.5 h-3.5" />
+            <span>Custom Modules ({modules.length})</span>
           </button>
           <button
             type="button"
-            onClick={openBlankCreator}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer"
+            onClick={() => setWorkspaceMode('approvals')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              workspaceMode === 'approvals'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>New Custom Module</span>
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Approvals</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('automations')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              workspaceMode === 'automations'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>Automations</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode('reports')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+              workspaceMode === 'reports'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+            }`}
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            <span>Custom Reports</span>
           </button>
         </div>
       </div>
 
-      {banner && (
-        <div
-          className={`px-4 py-2.5 rounded-lg border text-xs flex items-center justify-between gap-2 ${
-            banner.type === 'ok'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-red-50 border-red-200 text-red-700'
-          }`}
-        >
-          <span>{banner.text}</span>
-          <button type="button" onClick={() => setBanner(null)} className="p-0.5 cursor-pointer">
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
+      {workspaceMode === 'builtin' ? (
+        <ExistingModuleCustomizerPanel />
+      ) : workspaceMode === 'approvals' ? (
+        <ApprovalWorkflowsPanel customModules={modules} />
+      ) : workspaceMode === 'automations' ? (
+        <AutomationRulesPanel customModules={modules} />
+      ) : workspaceMode === 'reports' ? (
+        <CrossModuleReportsView embedded onNavigate={onNavigate} />
+      ) : (
+        <>
+          {banner && (
+            <div
+              className={`px-4 py-2.5 rounded-lg border text-xs flex items-center justify-between gap-2 ${
+                banner.type === 'ok'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              <span>{banner.text}</span>
+              <button type="button" onClick={() => setBanner(null)} className="p-0.5 cursor-pointer">
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
-      {/* Main Split Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Main Split Workspace */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left Sidebar: Custom Modules List */}
         <div className="lg:col-span-4 bg-white rounded-lg border border-slate-200 overflow-hidden">
           <div className="p-3.5 border-b border-slate-200 bg-slate-50/70 space-y-2.5">
@@ -850,7 +1321,9 @@ export function DeveloperToolsView({
                       </span>
                     </div>
                     <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 font-mono tabular-nums">
-                      <span>{activeFieldCount} fields</span>
+                      <span>
+                        {activeFieldCount} fields · {(mod.childTables || []).filter((t) => t.status === 'active').length} tables
+                      </span>
                       <span>{mod.recordCount ?? 0} records</span>
                     </div>
                   </button>
@@ -1008,33 +1481,45 @@ export function DeveloperToolsView({
               </div>
 
               {/* Sub-navigation Tabs */}
-              <div className="px-4 pt-3 border-b border-slate-200 flex items-center gap-4 text-xs">
+              <div className="px-4 pt-3 border-b border-slate-200 flex items-center gap-4 overflow-x-auto text-xs">
                 <button
                   type="button"
                   onClick={() => setSubTab('fields')}
-                  className={`pb-2.5 font-semibold border-b-2 transition-colors cursor-pointer ${
+                  className={`pb-2.5 font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     subTab === 'fields'
                       ? 'border-blue-700 text-blue-700'
                       : 'border-transparent text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Visual Field Designer &amp; Data Mapper ({selectedModule.fields.filter((f) => f.status === 'active').length})
+                  Visual Field Designer ({selectedModule.fields.filter((f) => f.status === 'active').length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('childTables')}
+                  className={`pb-2.5 font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+                    subTab === 'childTables'
+                      ? 'border-blue-700 text-blue-700'
+                      : 'border-transparent text-slate-500 hover:text-slate-800'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  <span>Child Tables ({activeModuleChildTables.length})</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setSubTab('settings')}
-                  className={`pb-2.5 font-semibold border-b-2 transition-colors cursor-pointer ${
+                  className={`pb-2.5 font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     subTab === 'settings'
                       ? 'border-blue-700 text-blue-700'
                       : 'border-transparent text-slate-500 hover:text-slate-800'
                   }`}
                 >
-                  Module Settings &amp; Numbering
+                  Module Settings
                 </button>
                 <button
                   type="button"
                   onClick={() => setSubTab('permissions')}
-                  className={`pb-2.5 font-semibold border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                  className={`pb-2.5 font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
                     subTab === 'permissions'
                       ? 'border-blue-700 text-blue-700'
                       : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -1109,9 +1594,14 @@ export function DeveloperToolsView({
                                 <span className="text-[11px] font-medium text-blue-700">
                                   {typeMeta?.label || field.fieldType}
                                 </span>
-                                <span className="text-[11px] text-slate-400 font-mono">
+                                <span className="text-[11px] font-mono text-slate-400">
                                   Width {field.colSpan}/12
                                 </span>
+                                {field.isUnique && (
+                                  <span className="text-[10px] font-semibold uppercase text-slate-700">
+                                    Unique
+                                  </span>
+                                )}
                                 {isArchived && (
                                   <span className="text-[10px] font-semibold uppercase text-amber-700">
                                     Archived (Data Preserved)
@@ -1138,6 +1628,18 @@ export function DeveloperToolsView({
                                     {field.lookupConfig?.autoFillRules?.length
                                       ? ` · ${field.lookupConfig.autoFillRules.length} auto-fill rule(s)`
                                       : ''}
+                                  </span>
+                                )}
+                                {field.fieldType === 'formula' && field.formulaExpression && (
+                                  <span className="inline-flex items-center gap-1 text-indigo-700 font-mono">
+                                    <Calculator className="w-3 h-3" />
+                                    = {field.formulaExpression}
+                                  </span>
+                                )}
+                                {field.visibilityRules && field.visibilityRules.rules.length > 0 && (
+                                  <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
+                                    <GitBranch className="w-3 h-3" />
+                                    Conditional ({field.visibilityRules.rules.length} rule{field.visibilityRules.rules.length === 1 ? '' : 's'})
                                   </span>
                                 )}
                               </div>
@@ -1186,6 +1688,108 @@ export function DeveloperToolsView({
                                   onClick={() => setArchiveConfirmField(field)}
                                   className="p-1.5 rounded border border-slate-200 text-amber-700 hover:bg-amber-50 cursor-pointer"
                                   title="Archive / Remove Field"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 1B: CHILD TABLES (REPEATING SUB-ENTRIES) */}
+              {subTab === 'childTables' && (
+                <div className="p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      <p className="text-xs text-slate-600">
+                        Add repeating line-item sub-tables (e.g., trip expenses, toll legs, tyre serial checks) with row formulas and parent rollups.
+                      </p>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={showArchivedTables}
+                          onChange={(e) => setShowArchivedTables(e.target.checked)}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Show archived tables</span>
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={openAddChildTable}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 whitespace-nowrap cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Child Table</span>
+                    </button>
+                  </div>
+
+                  {visibleChildTables.length === 0 ? (
+                    <div className="border border-dashed border-slate-300 rounded-lg p-8 text-center text-xs text-slate-500">
+                      No child tables configured yet. Click &ldquo;Add Child Table&rdquo; to attach repeating sub-rows to every {selectedModule.name} record.
+                    </div>
+                  ) : (
+                    <div className="border border-slate-200 rounded-lg divide-y divide-slate-100">
+                      {visibleChildTables.map((tbl) => {
+                        const isArchived = tbl.status === 'archived';
+                        return (
+                          <div
+                            key={tbl.id}
+                            className={`p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                              isArchived ? 'bg-slate-50/70 opacity-75' : 'hover:bg-slate-50/60'
+                            }`}
+                          >
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Table2 className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                                <span className="text-xs font-bold text-slate-900">{tbl.title}</span>
+                                <span className="text-[11px] font-mono text-slate-500">
+                                  ({tbl.tableKey})
+                                </span>
+                                <span className="text-[11px] font-mono text-slate-400">
+                                  {tbl.columns.length} cols · Rows {tbl.minRows}–{tbl.maxRows}
+                                </span>
+                                {isArchived && (
+                                  <span className="text-[10px] font-semibold uppercase text-amber-700">
+                                    Archived
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                Columns: {tbl.columns.map((c) => c.label).join(', ')}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => openEditChildTable(tbl)}
+                                className="p-1.5 rounded border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer"
+                                title="Edit Child Table"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                              {isArchived ? (
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => void handleRestoreChildTable(tbl)}
+                                  className="p-1.5 rounded border border-emerald-200 text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                                  title="Restore Child Table"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setArchiveConfirmTable(tbl)}
+                                  className="p-1.5 rounded border border-slate-200 text-amber-700 hover:bg-amber-50 cursor-pointer"
+                                  title="Archive / Remove Child Table"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -1389,6 +1993,7 @@ export function DeveloperToolsView({
                             <th className="py-2.5 px-2 text-center">Delete</th>
                             <th className="py-2.5 px-2 text-center">Print</th>
                             <th className="py-2.5 px-2 text-center">Export</th>
+                            <th className="py-2.5 px-2 text-center">Files</th>
                             <th className="py-2.5 px-3 text-right">Quick Preset</th>
                           </tr>
                         </thead>
@@ -1413,12 +2018,13 @@ export function DeveloperToolsView({
                                     'canDelete',
                                     'canPrint',
                                     'canExport',
+                                    'canUploadAttachments',
                                   ] as const
                                 ).map((permKey) => (
                                   <td key={permKey} className="py-2.5 px-2 text-center">
                                     <input
                                       type="checkbox"
-                                      checked={row[permKey]}
+                                      checked={Boolean(row[permKey])}
                                       disabled={isRowOwner}
                                       onChange={(e) =>
                                         updatePermFlag(row.userId, permKey, e.target.checked)
@@ -1795,38 +2401,63 @@ export function DeveloperToolsView({
                   </select>
                 </div>
 
-                {fieldDraft.fieldType !== 'checkbox' && fieldDraft.fieldType !== 'lookup' && (
-                  <>
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">Placeholder</label>
-                      <input
-                        type="text"
-                        value={fieldDraft.placeholder}
-                        onChange={(e) =>
-                          setFieldDraft((p) => ({ ...p, placeholder: e.target.value }))
-                        }
-                        className="w-full px-3 py-2 border border-slate-300 rounded-md"
-                      />
-                    </div>
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1">Default Value</label>
-                      <input
-                        type="text"
-                        value={fieldDraft.defaultValue}
-                        onChange={(e) =>
-                          setFieldDraft((p) => ({ ...p, defaultValue: e.target.value }))
-                        }
-                        className="w-full px-3 py-2 border border-slate-300 rounded-md"
-                      />
-                    </div>
-                  </>
+                {fieldDraft.fieldType !== 'checkbox' &&
+                  fieldDraft.fieldType !== 'lookup' &&
+                  fieldDraft.fieldType !== 'formula' &&
+                  fieldDraft.fieldType !== 'autonumber' &&
+                  fieldDraft.fieldType !== 'attachment' &&
+                  !isVisualHelperFieldType(fieldDraft.fieldType) && (
+                    <>
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">Placeholder</label>
+                        <input
+                          type="text"
+                          value={fieldDraft.placeholder}
+                          onChange={(e) =>
+                            setFieldDraft((p) => ({ ...p, placeholder: e.target.value }))
+                          }
+                          className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">Default Value</label>
+                        <input
+                          type="text"
+                          value={fieldDraft.defaultValue}
+                          onChange={(e) =>
+                            setFieldDraft((p) => ({ ...p, defaultValue: e.target.value }))
+                          }
+                          placeholder={fieldDraft.fieldType === 'date' ? 'today or YYYY-MM-DD' : ''}
+                          className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                {fieldDraft.fieldType === 'info_note' && (
+                  <div className="sm:col-span-2">
+                    <label className="block font-semibold text-slate-700 mb-1">
+                      Guidance Note Message
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={fieldDraft.defaultValue}
+                      onChange={(e) =>
+                        setFieldDraft((p) => ({ ...p, defaultValue: e.target.value }))
+                      }
+                      placeholder="Guidance note shown to data-entry staff..."
+                      className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                    />
+                  </div>
                 )}
               </div>
 
-              {fieldDraft.fieldType === 'select' && (
+              {(fieldDraft.fieldType === 'select' ||
+                fieldDraft.fieldType === 'multiselect' ||
+                fieldDraft.fieldType === 'radio') && (
                 <div>
                   <label className="block font-semibold text-slate-700 mb-1">
-                    Dropdown Options (one per line or comma-separated) <span className="text-red-600">*</span>
+                    Choice Options (one per line or comma-separated) <span className="text-red-600">*</span>
                   </label>
                   <textarea
                     rows={3}
@@ -1838,6 +2469,138 @@ export function DeveloperToolsView({
                     placeholder={'New\nRetreaded\nWorn Out\nScrap'}
                     className="w-full px-3 py-2 border border-slate-300 rounded-md"
                   />
+                </div>
+              )}
+
+              {/* ATTACHMENT INFO */}
+              {fieldDraft.fieldType === 'attachment' && (
+                <div className="p-3 rounded-lg border border-slate-200 bg-slate-50 flex items-start gap-2.5 text-[11px] text-slate-600">
+                  <Paperclip className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                  <div>
+                    Users with <span className="font-semibold text-slate-900">Files</span> upload permission can attach PNG, JPG, WebP, or PDF scans (max 4 MB per file) stored securely per company. Exports &amp; Print resolve cleanly to the uploaded filename.
+                  </div>
+                </div>
+              )}
+
+              {/* FORMULA BUILDER */}
+              {fieldDraft.fieldType === 'formula' && (
+                <div className="p-3.5 rounded-lg border border-indigo-200 bg-indigo-50/40 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-bold text-slate-900">
+                      <Calculator className="w-4 h-4 text-indigo-700" />
+                      <span>Calculated Formula Expression (Read-Only Safe Engine)</span>
+                    </div>
+                  </div>
+                  <input
+                    required
+                    type="text"
+                    value={fieldDraft.formulaExpression}
+                    onChange={(e) =>
+                      setFieldDraft((p) => ({ ...p, formulaExpression: e.target.value }))
+                    }
+                    placeholder="e.g., ROUND(quantity * rate, 2) + SUM(items.amount)"
+                    className="w-full px-3 py-2 border border-indigo-300 rounded-md bg-white font-mono text-xs"
+                  />
+                  {parentFormulaValidation && (
+                    <div
+                      className={`text-[11px] font-medium ${
+                        parentFormulaValidation.valid ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {parentFormulaValidation.valid
+                        ? 'Formula syntax verified.'
+                        : parentFormulaValidation.error}
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                      Click to Insert Field or Child Table Rollup
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(selectedModule.fields || [])
+                        .filter((f) => f.status === 'active' && f.fieldKey !== fieldDraft.fieldKey)
+                        .map((f) => (
+                          <button
+                            key={f.fieldKey}
+                            type="button"
+                            onClick={() =>
+                              setFieldDraft((p) => ({
+                                ...p,
+                                formulaExpression: p.formulaExpression
+                                  ? `${p.formulaExpression} ${f.fieldKey}`
+                                  : f.fieldKey,
+                              }))
+                            }
+                            className="px-2 py-0.5 text-[10px] font-mono rounded border border-indigo-200 bg-white text-indigo-800 hover:bg-indigo-50 cursor-pointer"
+                          >
+                            {f.fieldKey}
+                          </button>
+                        ))}
+                      {activeModuleChildTables.flatMap((t) => [
+                        <button
+                          key={`${t.tableKey}__count`}
+                          type="button"
+                          onClick={() =>
+                            setFieldDraft((p) => ({
+                              ...p,
+                              formulaExpression: p.formulaExpression
+                                ? `${p.formulaExpression} COUNT(${t.tableKey})`
+                                : `COUNT(${t.tableKey})`,
+                            }))
+                          }
+                          className="px-2 py-0.5 text-[10px] font-mono rounded border border-blue-200 bg-white text-blue-800 hover:bg-blue-50 cursor-pointer"
+                        >
+                          COUNT({t.tableKey})
+                        </button>,
+                        ...(t.columns || [])
+                          .filter(
+                            (c) =>
+                              c.colType === 'number' ||
+                              c.colType === 'decimal' ||
+                              c.colType === 'currency' ||
+                              c.colType === 'formula'
+                          )
+                          .map((c) => (
+                            <button
+                              key={`${t.tableKey}.${c.colKey}`}
+                              type="button"
+                              onClick={() =>
+                                setFieldDraft((p) => ({
+                                  ...p,
+                                  formulaExpression: p.formulaExpression
+                                    ? `${p.formulaExpression} SUM(${t.tableKey}.${c.colKey})`
+                                    : `SUM(${t.tableKey}.${c.colKey})`,
+                                }))
+                              }
+                              className="px-2 py-0.5 text-[10px] font-mono rounded border border-blue-200 bg-white text-blue-800 hover:bg-blue-50 cursor-pointer"
+                            >
+                              SUM({t.tableKey}.{c.colKey})
+                            </button>
+                          )),
+                      ])}
+                    </div>
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {BUILTIN_FORMULA_HELPERS.slice(0, 10).map((h) => (
+                        <button
+                          key={h.id}
+                          type="button"
+                          title={h.description}
+                          onClick={() =>
+                            setFieldDraft((p) => ({
+                              ...p,
+                              formulaExpression: p.formulaExpression
+                                ? `${p.formulaExpression}${h.snippet}`
+                                : h.snippet.trim(),
+                            }))
+                          }
+                          className="px-2 py-0.5 text-[10px] rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+                        >
+                          {h.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -2009,30 +2772,175 @@ export function DeveloperToolsView({
                 </div>
               )}
 
+              {/* CONDITIONAL VISIBILITY RULES */}
+              <div className="p-3.5 rounded-lg border border-slate-200 bg-slate-50/60 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                    <GitBranch className="w-3.5 h-3.5 text-amber-700" />
+                    <span>Conditional Visibility Rules</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {fieldDraft.visibilityRules.length > 1 && (
+                      <select
+                        value={fieldDraft.visibilityMatch}
+                        onChange={(e) =>
+                          setFieldDraft((p) => ({
+                            ...p,
+                            visibilityMatch: e.target.value as 'all' | 'any',
+                          }))
+                        }
+                        className="px-2 py-1 border border-slate-300 rounded bg-white text-[11px]"
+                      >
+                        <option value="all">Match ALL rules</option>
+                        <option value="any">Match ANY rule</option>
+                      </select>
+                    )}
+                    <button
+                      type="button"
+                      disabled={autoFillTargetCandidates.length === 0}
+                      onClick={() => {
+                        const firstKey = autoFillTargetCandidates[0]?.fieldKey || '';
+                        if (!firstKey) return;
+                        setFieldDraft((p) => ({
+                          ...p,
+                          visibilityRules: [
+                            ...p.visibilityRules,
+                            { fieldKey: firstKey, operator: 'equals', value: '' },
+                          ],
+                        }));
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add Condition</span>
+                    </button>
+                  </div>
+                </div>
+
+                {fieldDraft.visibilityRules.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    Always visible. Add conditions to dynamically show/hide this field based on another field&apos;s value (hidden required fields are safely skipped on save).
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {fieldDraft.visibilityRules.map((rule, rIdx) => {
+                      const opMeta = VISIBILITY_OPERATORS.find((o) => o.value === rule.operator);
+                      return (
+                        <div key={rIdx} className="grid grid-cols-12 gap-1.5 items-center">
+                          <select
+                            value={rule.fieldKey}
+                            onChange={(e) =>
+                              setFieldDraft((p) => ({
+                                ...p,
+                                visibilityRules: p.visibilityRules.map((r, i) =>
+                                  i === rIdx ? { ...r, fieldKey: e.target.value } : r
+                                ),
+                              }))
+                            }
+                            className="col-span-4 px-2 py-1.5 border border-slate-300 rounded bg-white text-[11px]"
+                          >
+                            {autoFillTargetCandidates.map((cand) => (
+                              <option key={cand.fieldKey} value={cand.fieldKey}>
+                                {cand.label}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            value={rule.operator}
+                            onChange={(e) =>
+                              setFieldDraft((p) => ({
+                                ...p,
+                                visibilityRules: p.visibilityRules.map((r, i) =>
+                                  i === rIdx
+                                    ? { ...r, operator: e.target.value as VisibilityOperator }
+                                    : r
+                                ),
+                              }))
+                            }
+                            className="col-span-4 px-2 py-1.5 border border-slate-300 rounded bg-white text-[11px]"
+                          >
+                            {VISIBILITY_OPERATORS.map((op) => (
+                              <option key={op.value} value={op.value}>
+                                {op.label}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            disabled={!opMeta?.needsVal}
+                            value={rule.value || ''}
+                            onChange={(e) =>
+                              setFieldDraft((p) => ({
+                                ...p,
+                                visibilityRules: p.visibilityRules.map((r, i) =>
+                                  i === rIdx ? { ...r, value: e.target.value } : r
+                                ),
+                              }))
+                            }
+                            placeholder={opMeta?.needsVal ? 'Match value...' : 'No value needed'}
+                            className="col-span-3 px-2 py-1.5 border border-slate-300 rounded bg-white text-[11px] disabled:bg-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFieldDraft((p) => ({
+                                ...p,
+                                visibilityRules: p.visibilityRules.filter((_, i) => i !== rIdx),
+                              }))
+                            }
+                            className="col-span-1 p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer flex justify-center"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
               {/* Validation & Surface Visibility */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-2 border-t border-slate-200">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 pt-2 border-t border-slate-200">
                 {(
                   [
-                    ['required', 'Required'],
-                    ['showInEntry', 'Entry Form'],
-                    ['showInList', 'List Table'],
-                    ['showInPrint', 'Print / PDF'],
-                    ['showInCsv', 'CSV Export'],
+                    [
+                      'required',
+                      'Required',
+                      fieldDraft.fieldType === 'formula' ||
+                        fieldDraft.fieldType === 'autonumber' ||
+                        isVisualHelperFieldType(fieldDraft.fieldType),
+                    ],
+                    [
+                      'isUnique',
+                      'No Duplicates',
+                      fieldDraft.fieldType === 'formula' ||
+                        fieldDraft.fieldType === 'autonumber' ||
+                        isVisualHelperFieldType(fieldDraft.fieldType) ||
+                        fieldDraft.fieldType === 'attachment' ||
+                        fieldDraft.fieldType === 'checkbox',
+                    ],
+                    ['showInEntry', 'Entry Form', false],
+                    ['showInList', 'List Table', isVisualHelperFieldType(fieldDraft.fieldType)],
+                    ['showInPrint', 'Print / PDF', false],
+                    ['showInCsv', 'CSV Export', isVisualHelperFieldType(fieldDraft.fieldType)],
                   ] as const
-                ).map(([key, label]) => (
+                ).map(([key, label, isDisabled]) => (
                   <label
                     key={key}
-                    className="flex items-center gap-2 px-2.5 py-2 rounded border border-slate-200 bg-slate-50/70 cursor-pointer"
+                    className={`flex items-center gap-1.5 px-2 py-2 rounded border border-slate-200 bg-slate-50/70 ${
+                      isDisabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'
+                    }`}
                   >
                     <input
                       type="checkbox"
+                      disabled={isDisabled}
                       checked={fieldDraft[key]}
                       onChange={(e) =>
                         setFieldDraft((p) => ({ ...p, [key]: e.target.checked }))
                       }
                       className="rounded border-slate-300 text-blue-700"
                     />
-                    <span className="font-medium text-slate-800">{label}</span>
+                    <span className="font-medium text-slate-800 text-[11px]">{label}</span>
                   </label>
                 ))}
               </div>
@@ -2049,10 +2957,463 @@ export function DeveloperToolsView({
               </button>
               <button
                 type="submit"
-                disabled={busyAction}
+                disabled={busyAction || Boolean(parentFormulaValidation && !parentFormulaValidation.valid)}
                 className="px-4 py-1.5 rounded-lg bg-blue-700 text-white font-semibold hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
               >
                 {busyAction ? 'Saving...' : fieldDraft.id ? 'Save Field Changes' : 'Add Field'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* CHILD TABLE DESIGNER MODAL */}
+      {childTableModalOpen && selectedModule && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4"
+          onClick={() => !busyAction && setChildTableModalOpen(false)}
+        >
+          <form
+            onSubmit={handleSaveChildTable}
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white border border-slate-200 rounded-xl shadow-xl w-full max-w-4xl overflow-hidden text-xs"
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div>
+                <h3 className="font-display text-sm font-bold text-slate-900">
+                  {childTableDraft.id
+                    ? `Edit Child Table — ${childTableDraft.title}`
+                    : `Add Repeating Child Table to ${selectedModule.name}`}
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Define line-item columns, row-level calculations, and footer totals usable inside parent formulas via SUM/AVG/COUNT(tableKey.colKey).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChildTableModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                <div className="sm:col-span-5">
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Table Title <span className="text-red-600">*</span>
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    value={childTableDraft.title}
+                    onChange={(e) => setChildTableDraft((p) => ({ ...p, title: e.target.value }))}
+                    placeholder="e.g., Trip Expense Items"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Table Key (Auto)
+                  </label>
+                  <input
+                    type="text"
+                    disabled={Boolean(childTableDraft.id)}
+                    value={childTableDraft.tableKey}
+                    onChange={(e) =>
+                      setChildTableDraft((p) => ({ ...p, tableKey: e.target.value }))
+                    }
+                    placeholder="expense_items"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md font-mono disabled:bg-slate-100"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 mb-1">Min Rows</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    value={childTableDraft.minRows}
+                    onChange={(e) =>
+                      setChildTableDraft((p) => ({
+                        ...p,
+                        minRows: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md font-mono"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 mb-1">Max Rows</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={childTableDraft.maxRows}
+                    onChange={(e) =>
+                      setChildTableDraft((p) => ({
+                        ...p,
+                        maxRows: Math.max(1, Number(e.target.value) || 50),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md font-mono"
+                  />
+                </div>
+
+                <div className="sm:col-span-8">
+                  <label className="block font-semibold text-slate-700 mb-1">Description</label>
+                  <input
+                    type="text"
+                    value={childTableDraft.description}
+                    onChange={(e) =>
+                      setChildTableDraft((p) => ({ ...p, description: e.target.value }))
+                    }
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+
+                <div className="sm:col-span-4 flex items-center gap-4 pt-5">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={childTableDraft.showInEntry}
+                      onChange={(e) =>
+                        setChildTableDraft((p) => ({ ...p, showInEntry: e.target.checked }))
+                      }
+                    />
+                    <span className="font-medium text-slate-700">Show on Entry</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={childTableDraft.showInPrint}
+                      onChange={(e) =>
+                        setChildTableDraft((p) => ({ ...p, showInPrint: e.target.checked }))
+                      }
+                    />
+                    <span className="font-medium text-slate-700">Show in Print/PDF</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Repeating Columns Editor */}
+              <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-900">
+                    Table Columns ({childTableDraft.columns.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setChildTableDraft((p) => ({
+                        ...p,
+                        columns: [...p.columns, createEmptyChildCol()],
+                      }))
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Column</span>
+                  </button>
+                </div>
+
+                <div className="space-y-2.5">
+                  {childTableDraft.columns.map((col, cIdx) => {
+                    const rowFormulaCheck =
+                      col.colType === 'formula' && col.formulaExpression.trim()
+                        ? validateFormulaSyntax(col.formulaExpression, { scope: 'child' })
+                        : null;
+                    const colLookupMeta = availableLookupSourcesForSelected.find(
+                      (s) => s.sourceKey === col.targetSource
+                    );
+
+                    return (
+                      <div
+                        key={cIdx}
+                        className="p-3 rounded-lg border border-slate-200 bg-slate-50/70 space-y-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-mono font-bold text-slate-500">
+                            Column #{cIdx + 1} {col.colKey ? `(${col.colKey})` : ''}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={cIdx === 0}
+                              onClick={() =>
+                                setChildTableDraft((p) => {
+                                  const cols = [...p.columns];
+                                  const [it] = cols.splice(cIdx, 1);
+                                  cols.splice(cIdx - 1, 0, it);
+                                  return { ...p, columns: cols };
+                                })
+                              }
+                              className="p-1 rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={cIdx === childTableDraft.columns.length - 1}
+                              onClick={() =>
+                                setChildTableDraft((p) => {
+                                  const cols = [...p.columns];
+                                  const [it] = cols.splice(cIdx, 1);
+                                  cols.splice(cIdx + 1, 0, it);
+                                  return { ...p, columns: cols };
+                                })
+                              }
+                              className="p-1 rounded border border-slate-200 bg-white text-slate-600 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={childTableDraft.columns.length <= 1}
+                              onClick={() =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.filter((_, i) => i !== cIdx),
+                                }))
+                              }
+                              className="p-1 rounded border border-red-200 bg-white text-red-700 disabled:opacity-30 cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-12 gap-2 items-end">
+                          <div className="col-span-12 sm:col-span-4">
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                              Column Label <span className="text-red-600">*</span>
+                            </label>
+                            <input
+                              required
+                              type="text"
+                              value={col.label}
+                              onChange={(e) =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx ? { ...x, label: e.target.value } : x
+                                  ),
+                                }))
+                              }
+                              placeholder="e.g., Amount (₹)"
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                            />
+                          </div>
+                          <div className="col-span-6 sm:col-span-3">
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                              Column Type
+                            </label>
+                            <select
+                              value={col.colType}
+                              onChange={(e) =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx
+                                      ? { ...x, colType: e.target.value as CustomChildColType }
+                                      : x
+                                  ),
+                                }))
+                              }
+                              className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
+                            >
+                              {CHILD_COL_TYPE_OPTIONS.map((o) => (
+                                <option key={o.type} value={o.type}>
+                                  {o.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="col-span-6 sm:col-span-2">
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                              Align
+                            </label>
+                            <select
+                              value={col.align}
+                              onChange={(e) =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx
+                                      ? { ...x, align: e.target.value as 'left' | 'center' | 'right' }
+                                      : x
+                                  ),
+                                }))
+                              }
+                              className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
+                            >
+                              <option value="left">Left</option>
+                              <option value="center">Center</option>
+                              <option value="right">Right</option>
+                            </select>
+                          </div>
+                          <div className="col-span-12 sm:col-span-3 flex items-center gap-3 pb-1.5">
+                            {col.colType !== 'formula' && (
+                              <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={col.required}
+                                  onChange={(e) =>
+                                    setChildTableDraft((p) => ({
+                                      ...p,
+                                      columns: p.columns.map((x, i) =>
+                                        i === cIdx ? { ...x, required: e.target.checked } : x
+                                      ),
+                                    }))
+                                  }
+                                />
+                                <span>Required</span>
+                              </label>
+                            )}
+                            {(col.colType === 'number' ||
+                              col.colType === 'decimal' ||
+                              col.colType === 'currency' ||
+                              col.colType === 'formula') && (
+                              <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={col.sumInFooter}
+                                  onChange={(e) =>
+                                    setChildTableDraft((p) => ({
+                                      ...p,
+                                      columns: p.columns.map((x, i) =>
+                                        i === cIdx ? { ...x, sumInFooter: e.target.checked } : x
+                                      ),
+                                    }))
+                                  }
+                                />
+                                <span>Sum Footer</span>
+                              </label>
+                            )}
+                          </div>
+                        </div>
+
+                        {col.colType === 'select' && (
+                          <div>
+                            <input
+                              required
+                              type="text"
+                              value={col.optionsText}
+                              onChange={(e) =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx ? { ...x, optionsText: e.target.value } : x
+                                  ),
+                                }))
+                              }
+                              placeholder="Options (comma-separated, e.g., Cash, UPI, Credit)"
+                              className="w-full px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                            />
+                          </div>
+                        )}
+
+                        {col.colType === 'lookup' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <select
+                              value={col.targetSource}
+                              onChange={(e) => {
+                                const nextSrc = e.target.value;
+                                const meta = availableLookupSourcesForSelected.find(
+                                  (s) => s.sourceKey === nextSrc
+                                );
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx
+                                      ? {
+                                          ...x,
+                                          targetSource: nextSrc,
+                                          displayField:
+                                            meta?.displayFields[0]?.key || 'recordNumber',
+                                        }
+                                      : x
+                                  ),
+                                }));
+                              }}
+                              className="px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                            >
+                              {availableLookupSourcesForSelected.map((s) => (
+                                <option key={s.sourceKey} value={s.sourceKey}>
+                                  {s.label}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              value={col.displayField}
+                              onChange={(e) =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx ? { ...x, displayField: e.target.value } : x
+                                  ),
+                                }))
+                              }
+                              className="px-2.5 py-1.5 border border-slate-300 rounded bg-white"
+                            >
+                              {(colLookupMeta?.displayFields || []).map((df) => (
+                                <option key={df.key} value={df.key}>
+                                  {df.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        {col.colType === 'formula' && (
+                          <div className="space-y-1">
+                            <input
+                              required
+                              type="text"
+                              value={col.formulaExpression}
+                              onChange={(e) =>
+                                setChildTableDraft((p) => ({
+                                  ...p,
+                                  columns: p.columns.map((x, i) =>
+                                    i === cIdx ? { ...x, formulaExpression: e.target.value } : x
+                                  ),
+                                }))
+                              }
+                              placeholder="Row formula using column keys, e.g., qty * rate"
+                              className="w-full px-2.5 py-1.5 border border-indigo-300 rounded bg-white font-mono"
+                            />
+                            {rowFormulaCheck && !rowFormulaCheck.valid && (
+                              <div className="text-[11px] text-red-700">{rowFormulaCheck.error}</div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setChildTableModalOpen(false)}
+                className="px-3.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busyAction}
+                className="px-4 py-1.5 rounded-lg bg-blue-700 text-white font-semibold hover:bg-blue-800 disabled:opacity-50 cursor-pointer"
+              >
+                {busyAction
+                  ? 'Saving...'
+                  : childTableDraft.id
+                  ? 'Save Child Table'
+                  : 'Add Child Table'}
               </button>
             </div>
           </form>
@@ -2109,7 +3470,7 @@ export function DeveloperToolsView({
                 rows={8}
                 value={importJsonText}
                 onChange={(e) => setImportJsonText(e.target.value)}
-                placeholder='{"format":"vahanledger-custom-module-v1","module":{...},"fields":[...]}'
+                placeholder='{"format":"vahanledger-custom-module-v2","module":{...},"fields":[...],"childTables":[...]}'
                 className="w-full p-3 border border-slate-300 rounded-md font-mono text-[11px]"
               />
             </div>
@@ -2145,6 +3506,19 @@ export function DeveloperToolsView({
         onCancel={() => setArchiveConfirmField(null)}
         onConfirm={() => void handleArchiveOrDeleteField()}
       />
+
+      {/* ARCHIVE / REMOVE CHILD TABLE CONFIRMATION */}
+      <ConfirmModal
+        open={Boolean(archiveConfirmTable)}
+        title={`Archive / Remove "${archiveConfirmTable?.title || ''}"?`}
+        description="If any records already store sub-rows for this child table, it will be safely archived so historical data remains preserved. Unused child tables will be deleted cleanly."
+        confirmLabel="Archive / Remove Table"
+        busy={busyAction}
+        onCancel={() => setArchiveConfirmTable(null)}
+        onConfirm={() => void handleArchiveOrDeleteChildTable()}
+      />
+        </>
+      )}
     </div>
   );
 }

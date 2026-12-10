@@ -4,11 +4,24 @@ export type CustomFieldType =
   | 'number'
   | 'decimal'
   | 'currency'
+  | 'percentage'
   | 'date'
+  | 'time'
   | 'datetime'
   | 'select'
+  | 'multiselect'
+  | 'radio'
   | 'checkbox'
-  | 'lookup';
+  | 'lookup'
+  | 'formula'
+  | 'autonumber'
+  | 'phone'
+  | 'email'
+  | 'url'
+  | 'attachment'
+  | 'section_header'
+  | 'divider'
+  | 'info_note';
 
 export type CustomModuleStatus = 'active' | 'inactive' | 'archived';
 export type CustomFieldStatus = 'active' | 'archived';
@@ -41,8 +54,10 @@ export type BuiltInLookupSourceKey =
   | 'customers'
   | 'consignors_consignees'
   | 'suppliers'
+  | 'vehicle_owners'
   | 'lrs'
   | 'diesel_entries'
+  | 'freight_rates'
   | 'accounts';
 
 export type LookupTargetSource = BuiltInLookupSourceKey | `custom:${string}`;
@@ -56,6 +71,87 @@ export interface LookupFieldConfig {
   targetSource: LookupTargetSource;
   displayField: string;
   autoFillRules: AutoFillRule[];
+}
+
+export type VisibilityOperator =
+  | 'equals'
+  | 'not_equals'
+  | 'contains'
+  | 'is_empty'
+  | 'is_not_empty'
+  | 'gt'
+  | 'lt';
+
+export interface VisibilityRule {
+  fieldKey: string;
+  operator: VisibilityOperator;
+  value?: string;
+}
+
+export interface FieldVisibilityConfig {
+  match: 'all' | 'any';
+  rules: VisibilityRule[];
+}
+
+export type CustomChildColType =
+  | 'text'
+  | 'number'
+  | 'decimal'
+  | 'currency'
+  | 'date'
+  | 'select'
+  | 'lookup'
+  | 'formula';
+
+export interface CustomChildTableColumn {
+  colKey: string;
+  label: string;
+  colType: CustomChildColType;
+  required?: boolean;
+  widthPx?: number;
+  align?: 'left' | 'center' | 'right';
+  options?: string[];
+  lookupConfig?: LookupFieldConfig | null;
+  formulaExpression?: string | null;
+  sumInFooter?: boolean;
+  defaultValue?: string | null;
+  placeholder?: string | null;
+}
+
+export interface CustomModuleChildTableDef {
+  id: number;
+  companyId: number;
+  moduleId: number;
+  tableKey: string;
+  title: string;
+  description: string | null;
+  sortOrder: number;
+  minRows: number;
+  maxRows: number;
+  columns: CustomChildTableColumn[];
+  showInEntry: boolean;
+  showInPrint: boolean;
+  status: CustomFieldStatus;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CustomModuleChildRowItem {
+  id?: number;
+  rowOrder: number;
+  data: Record<string, unknown>;
+}
+
+export interface CustomModuleAttachmentMeta {
+  id: number;
+  moduleId: number;
+  recordId: number | null;
+  fieldKey: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedBy: number | null;
+  createdAt: string;
 }
 
 export interface CustomModuleListColumn {
@@ -78,8 +174,13 @@ export interface CustomModuleFieldDef {
   label: string;
   fieldType: CustomFieldType;
   placeholder: string | null;
+  helpText?: string | null;
   defaultValue: string | null;
   required: boolean;
+  isUnique: boolean;
+  formulaExpression: string | null;
+  autoNumberConfig?: { prefix: string; startNumber: number; padding: number } | null;
+  visibilityRules: FieldVisibilityConfig | null;
   sortOrder: number;
   colSpan: number;
   align: 'left' | 'center' | 'right';
@@ -101,6 +202,7 @@ export interface CustomModulePermissionSet {
   canDelete: boolean;
   canPrint: boolean;
   canExport: boolean;
+  canUploadAttachments: boolean;
 }
 
 export interface CustomModuleDef {
@@ -118,6 +220,7 @@ export interface CustomModuleDef {
   listConfig: CustomModuleListConfig | null;
   printConfig: Record<string, unknown> | null;
   fields: CustomModuleFieldDef[];
+  childTables?: CustomModuleChildTableDef[];
   permissions?: CustomModulePermissionSet;
   recordCount?: number;
   createdAt?: string;
@@ -139,7 +242,10 @@ export interface CustomModuleRecordRow {
       missing?: boolean;
     }
   >;
+  childRows?: Record<string, CustomModuleChildRowItem[]>;
+  attachments?: Record<string, CustomModuleAttachmentMeta>;
   status: 'active' | 'archived';
+  approvalStatus?: 'none' | 'pending' | 'approved' | 'rejected';
   createdBy: number | null;
   updatedBy: number | null;
   createdAt: string;
@@ -172,10 +278,11 @@ export interface CustomModuleEmployeePermRow {
   canDelete: boolean;
   canPrint: boolean;
   canExport: boolean;
+  canUploadAttachments: boolean;
 }
 
 export interface CustomModuleBlueprintJson {
-  format: 'vahanledger-custom-module-v1';
+  format: 'vahanledger-custom-module-v1' | 'vahanledger-custom-module-v2';
   exportedAt?: string;
   module: {
     moduleKey: string;
@@ -194,6 +301,9 @@ export interface CustomModuleBlueprintJson {
     placeholder?: string | null;
     defaultValue?: string | null;
     required: boolean;
+    isUnique?: boolean;
+    formulaExpression?: string | null;
+    visibilityRules?: FieldVisibilityConfig | null;
     sortOrder: number;
     colSpan: number;
     align: 'left' | 'center' | 'right';
@@ -205,6 +315,18 @@ export interface CustomModuleBlueprintJson {
     showInCsv: boolean;
     status?: CustomFieldStatus;
   }>;
+  childTables?: Array<{
+    tableKey: string;
+    title: string;
+    description?: string | null;
+    sortOrder: number;
+    minRows: number;
+    maxRows: number;
+    columns: CustomChildTableColumn[];
+    showInEntry: boolean;
+    showInPrint: boolean;
+    status?: CustomFieldStatus;
+  }>;
 }
 
 export const CUSTOM_FIELD_TYPE_META: Array<{
@@ -214,14 +336,27 @@ export const CUSTOM_FIELD_TYPE_META: Array<{
 }> = [
   { type: 'text', label: 'Short Text', hint: 'Single-line text, serial no., reference' },
   { type: 'textarea', label: 'Long Text / Notes', hint: 'Multi-line description or remarks' },
+  { type: 'phone', label: 'Phone Number', hint: 'Mobile or helpline phone number' },
+  { type: 'email', label: 'Email Address', hint: 'Validated email address' },
+  { type: 'url', label: 'Website / Tracking URL', hint: 'GPS link or portal URL' },
   { type: 'number', label: 'Number (Whole)', hint: 'Integer values like odometer KM or count' },
   { type: 'decimal', label: 'Decimal', hint: 'Precision quantities like weight or litres' },
   { type: 'currency', label: 'Currency (₹)', hint: 'INR monetary amounts with formatting' },
+  { type: 'percentage', label: 'Percentage (%)', hint: 'Commission, shortage, or tax percentage' },
   { type: 'date', label: 'Date', hint: 'Calendar date (YYYY-MM-DD)' },
+  { type: 'time', label: 'Time', hint: 'Clock time (HH:MM)' },
   { type: 'datetime', label: 'Date & Time', hint: 'Timestamp with date and time' },
-  { type: 'select', label: 'Dropdown', hint: 'Custom fixed list of choices' },
-  { type: 'checkbox', label: 'Yes / No Checkbox', hint: 'Boolean confirmation toggle' },
+  { type: 'select', label: 'Dropdown (Single)', hint: 'Choose one option from list' },
+  { type: 'multiselect', label: 'Multi-Select Tags', hint: 'Choose multiple choices or tags' },
+  { type: 'radio', label: 'Radio Buttons', hint: 'Quick visible option buttons' },
+  { type: 'checkbox', label: 'Yes / No Toggle', hint: 'Boolean confirmation toggle' },
   { type: 'lookup', label: 'Module Lookup', hint: 'Link to ERP Master, Transaction, or Custom Module' },
+  { type: 'formula', label: 'Calculated Formula', hint: 'Read-only auto-calculated math or child table rollup' },
+  { type: 'autonumber', label: 'Auto-Number Sequence', hint: 'Auto-generated sequence with prefix & padding' },
+  { type: 'attachment', label: 'File Attachment', hint: 'Upload bill/POD scan (PNG, JPG, WebP or PDF up to 4 MB)' },
+  { type: 'section_header', label: 'Section Header Banner', hint: 'Visual heading inside form' },
+  { type: 'divider', label: 'Divider Line', hint: 'Visual horizontal separator' },
+  { type: 'info_note', label: 'Instruction Note', hint: 'Read-only helper banner for users' },
 ];
 
 export const CUSTOM_SIDEBAR_GROUPS: CustomSidebarGroup[] = [
@@ -272,6 +407,11 @@ export const BUILTIN_LOOKUP_SOURCES: LookupSourceOptionMeta[] = [
       { key: 'status', label: 'Vehicle Status' },
       { key: 'assignedDriverId', label: 'Assigned Driver (Lookup)' },
       { key: 'assignedDriverName', label: 'Assigned Driver Name' },
+      { key: 'assignedDriverMobile', label: 'Assigned Driver Mobile (Chained)' },
+      { key: 'assignedDriverLicence', label: 'Assigned Driver Licence No. (Chained)' },
+      { key: 'latestLrNumber', label: 'Latest Active LR Number (Chained)' },
+      { key: 'latestLrRoute', label: 'Latest Active LR Route (Chained)' },
+      { key: 'latestLrProduct', label: 'Latest Active LR Product (Chained)' },
     ],
   },
   {
@@ -289,6 +429,7 @@ export const BUILTIN_LOOKUP_SOURCES: LookupSourceOptionMeta[] = [
       { key: 'mobile', label: 'Mobile Number' },
       { key: 'licenceNumber', label: 'Licence Number' },
       { key: 'salaryType', label: 'Salary Type' },
+      { key: 'salaryRate', label: 'Salary Rate (₹)' },
       { key: 'assignedVehicleId', label: 'Assigned Vehicle (Lookup)' },
       { key: 'assignedVehicleNumber', label: 'Assigned Vehicle Reg. No.' },
       { key: 'status', label: 'Driver Status' },
@@ -307,9 +448,13 @@ export const BUILTIN_LOOKUP_SOURCES: LookupSourceOptionMeta[] = [
       { key: 'customerName', label: 'Customer Name' },
       { key: 'companyName', label: 'Company Name' },
       { key: 'gstin', label: 'GSTIN' },
+      { key: 'pan', label: 'PAN' },
       { key: 'mobile', label: 'Mobile' },
+      { key: 'email', label: 'Email' },
       { key: 'contactPerson', label: 'Contact Person' },
+      { key: 'billingAddress', label: 'Billing Address' },
       { key: 'paymentTermsDays', label: 'Payment Terms (Days)' },
+      { key: 'creditLimit', label: 'Credit Limit (₹)' },
     ],
   },
   {
@@ -328,6 +473,9 @@ export const BUILTIN_LOOKUP_SOURCES: LookupSourceOptionMeta[] = [
       { key: 'gstin', label: 'GSTIN' },
       { key: 'mobile', label: 'Mobile' },
       { key: 'address', label: 'Address' },
+      { key: 'linkedCustomerId', label: 'Linked Billing Customer (ID)' },
+      { key: 'linkedCustomerName', label: 'Linked Billing Customer Name (Chained)' },
+      { key: 'linkedCustomerGstin', label: 'Linked Billing Customer GSTIN (Chained)' },
     ],
   },
   {
@@ -391,6 +539,44 @@ export const BUILTIN_LOOKUP_SOURCES: LookupSourceOptionMeta[] = [
       { key: 'ratePerLitre', label: 'Rate per Litre (₹)' },
       { key: 'totalAmount', label: 'Total Amount (₹)' },
       { key: 'invoiceNumber', label: 'Slip / Invoice No.' },
+    ],
+  },
+  {
+    sourceKey: 'vehicle_owners',
+    label: 'Vehicle Owners (Fleet & Market Owners)',
+    category: 'Built-in ERP Module',
+    displayFields: [
+      { key: 'ownerName', label: 'Owner Name' },
+      { key: 'companyName', label: 'Transport / Firm Name' },
+      { key: 'pan', label: 'PAN' },
+    ],
+    autoFillSourceFields: [
+      { key: 'ownerName', label: 'Owner Name' },
+      { key: 'companyName', label: 'Firm Name' },
+      { key: 'ownershipType', label: 'Ownership Type' },
+      { key: 'pan', label: 'PAN' },
+      { key: 'gstin', label: 'GSTIN' },
+      { key: 'tdsRate', label: 'TDS Rate (%)' },
+      { key: 'commissionRate', label: 'Commission Rate (%)' },
+      { key: 'mobile', label: 'Mobile' },
+      { key: 'city', label: 'City' },
+    ],
+  },
+  {
+    sourceKey: 'freight_rates',
+    label: 'Freight & Driver Salary Rates',
+    category: 'Built-in ERP Module',
+    displayFields: [
+      { key: 'laneLabel', label: 'Product & Route Lane' },
+      { key: 'rateAmount', label: 'Freight Rate (₹)' },
+    ],
+    autoFillSourceFields: [
+      { key: 'productName', label: 'Product Name' },
+      { key: 'fromStation', label: 'From Station' },
+      { key: 'toStation', label: 'To Station' },
+      { key: 'rateBasis', label: 'Rate Basis' },
+      { key: 'rateAmount', label: 'Freight Rate (₹)' },
+      { key: 'driverSalaryRate', label: 'Driver Salary Rate (₹)' },
     ],
   },
   {

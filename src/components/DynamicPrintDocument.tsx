@@ -1,4 +1,5 @@
 import React from 'react';
+import { formatCustomFieldCellValue } from '../lib/api';
 import { PrintLayoutConfig } from '../shared/form-config-types';
 import { PhysicalLrCompanyInfo, PhysicalLrSheet, PhysicalLrSheetProps } from './PhysicalLrSheet';
 
@@ -16,6 +17,20 @@ const ALIGN_CLASS: Record<string, string> = {
   right: 'text-right',
 };
 
+export interface DynamicPrintChildColumn {
+  colKey: string;
+  label: string;
+  colType: string;
+  align?: 'left' | 'center' | 'right';
+  sumInFooter?: boolean;
+}
+
+export interface DynamicPrintChildTable {
+  title: string;
+  columns: DynamicPrintChildColumn[];
+  rows: Array<{ data: Record<string, unknown> }>;
+}
+
 export interface DynamicPrintDocumentProps {
   printConfig: PrintLayoutConfig;
   company?: PhysicalLrCompanyInfo | null;
@@ -23,8 +38,32 @@ export interface DynamicPrintDocumentProps {
   signatureUrl?: string;
   values: Record<string, string | number | null | undefined>;
   customFields?: Record<string, unknown>;
+  childTables?: DynamicPrintChildTable[];
   copyTypeLabel?: string;
   physicalLrProps?: Omit<PhysicalLrSheetProps, 'mode' | 'printConfig'>;
+}
+
+function formatChildCellPrint(val: unknown, colType: string): string {
+  if (val === null || val === undefined || val === '') return '-';
+  if (colType === 'currency') {
+    const n = Number(val);
+    return Number.isFinite(n)
+      ? `₹ ${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+      : String(val);
+  }
+  if (colType === 'decimal') {
+    const n = Number(val);
+    return Number.isFinite(n)
+      ? n.toLocaleString('en-IN', { maximumFractionDigits: 3 })
+      : String(val);
+  }
+  if (colType === 'number') {
+    const n = Number(val);
+    return Number.isFinite(n)
+      ? n.toLocaleString('en-IN', { maximumFractionDigits: 0 })
+      : String(val);
+  }
+  return String(val);
 }
 
 export function DynamicPrintDocument({
@@ -34,6 +73,7 @@ export function DynamicPrintDocument({
   signatureUrl,
   values,
   customFields = {},
+  childTables = [],
   copyTypeLabel,
   physicalLrProps,
 }: DynamicPrintDocumentProps) {
@@ -104,9 +144,9 @@ export function DynamicPrintDocument({
   const isLegacyCompact = printConfig.variant === 'legacy_compact';
 
   const getVal = (key: string, isCustom?: boolean): string => {
+    const labelFallback = isCustom ? customFields[`${key}__label`] : undefined;
     const raw = isCustom ? customFields[key] : values[key] ?? customFields[key];
-    if (raw === null || raw === undefined || raw === '') return '-';
-    return String(raw);
+    return formatCustomFieldCellValue(raw, undefined, labelFallback);
   };
 
   return (
@@ -253,6 +293,111 @@ export function DynamicPrintDocument({
             </div>
           );
         })}
+
+        {childTables
+          .filter((ct) => ct.columns.length > 0)
+          .map((ct, ctIdx) => {
+            const hasSumCols = ct.columns.some((c) => c.sumInFooter);
+            return (
+              <div
+                key={`${ct.title}_${ctIdx}`}
+                className="overflow-hidden"
+                style={
+                  borderStyle === 'none'
+                    ? undefined
+                    : {
+                        borderStyle,
+                        borderWidth: `${printConfig.borderWidthPx}px`,
+                        borderColor: printConfig.borderColor,
+                      }
+                }
+              >
+                <div
+                  className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider"
+                  style={{
+                    backgroundColor: isLegacyCompact ? '#f8fafc' : printConfig.accentColor,
+                    color: isLegacyCompact ? '#0f172a' : '#ffffff',
+                    borderBottom: `1px solid ${printConfig.borderColor}`,
+                  }}
+                >
+                  {ct.title}
+                </div>
+                <table className="w-full border-collapse text-[10px]">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-300">
+                      <th className="px-2 py-1 text-left font-bold text-slate-600 w-8">#</th>
+                      {ct.columns.map((c) => (
+                        <th
+                          key={c.colKey}
+                          className={`px-2 py-1 font-bold text-slate-700 ${
+                            ALIGN_CLASS[c.align || 'left'] || 'text-left'
+                          }`}
+                        >
+                          {c.label}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ct.rows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={ct.columns.length + 1}
+                          className="px-2 py-2 text-center text-slate-400"
+                        >
+                          No line items recorded
+                        </td>
+                      </tr>
+                    ) : (
+                      ct.rows.map((r, rIdx) => (
+                        <tr key={rIdx} className="border-b border-slate-200">
+                          <td className="px-2 py-1 text-slate-500 font-mono tabular-nums">
+                            {rIdx + 1}
+                          </td>
+                          {ct.columns.map((c) => (
+                            <td
+                              key={c.colKey}
+                              className={`px-2 py-1 text-slate-900 tabular-nums ${
+                                ALIGN_CLASS[c.align || 'left'] || 'text-left'
+                              }`}
+                            >
+                              {formatChildCellPrint(r.data?.[c.colKey], c.colType)}
+                            </td>
+                          ))}
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                  {hasSumCols && ct.rows.length > 0 && (
+                    <tfoot>
+                      <tr className="bg-slate-100 border-t border-slate-400 font-bold text-slate-900">
+                        <td className="px-2 py-1 text-left uppercase text-[9px]">Total</td>
+                        {ct.columns.map((c) => {
+                          if (!c.sumInFooter) {
+                            return <td key={c.colKey} className="px-2 py-1" />;
+                          }
+                          const total = ct.rows.reduce((sum, r) => {
+                            const n = Number(r.data?.[c.colKey] ?? 0);
+                            return Number.isFinite(n) ? sum + n : sum;
+                          }, 0);
+                          return (
+                            <td
+                              key={c.colKey}
+                              className={`px-2 py-1 font-mono tabular-nums ${
+                                ALIGN_CLASS[c.align || 'right'] || 'text-right'
+                              }`}
+                            >
+                              {formatChildCellPrint(total, c.colType)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            );
+          })}
       </div>
 
       {/* Footer Note & Signatures */}

@@ -1,17 +1,21 @@
 import { and, desc, eq, ilike, ne, or } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, withDbRetry } from './index.ts';
 import {
   auditLogs,
+  bpclTransactions,
   companies,
   consignorsConsignees,
   customers,
   dieselEntries,
   driverVehicleAssignments,
   drivers,
+  fastagTransactions,
+  freightBills,
   freightRates,
   lrs,
   referenceMasters,
   suppliers,
+  tripAnomalies,
   userCompanyRoles,
   users,
   vehicleExpenses,
@@ -23,6 +27,7 @@ import {
   RoleKey,
   STANDARD_WORKFLOW_STEPS,
 } from '../shared/erp-types.ts';
+import { computePostedLedgerPnL } from '../server/accounting-engine.ts';
 
 export class ConflictError extends Error {
   constructor(message: string) {
@@ -87,51 +92,53 @@ export async function syncAuthenticatedUser(params: {
   fullName: string;
 }) {
   try {
-    const emailLower = params.email.trim().toLowerCase();
-    const existingCount = await db.select({ id: users.id }).from(users).limit(1);
-    const shouldPromoteAdmin =
-      existingCount.length === 0 || emailLower === 'agirs7717@gmail.com';
+    return await withDbRetry(async () => {
+      const emailLower = params.email.trim().toLowerCase();
+      const existingCount = await db.select({ id: users.id }).from(users).limit(1);
+      const shouldPromoteAdmin =
+        existingCount.length === 0 || emailLower === 'agirs7717@gmail.com';
 
-    const existingByEmail = await db
-      .select()
-      .from(users)
-      .where(eq(users.email, emailLower))
-      .limit(1);
+      const existingByEmail = await db
+        .select()
+        .from(users)
+        .where(eq(users.email, emailLower))
+        .limit(1);
 
-    if (existingByEmail.length > 0 && existingByEmail[0].uid !== params.uid) {
-      const updated = await db
-        .update(users)
-        .set({
+      if (existingByEmail.length > 0 && existingByEmail[0].uid !== params.uid) {
+        const updated = await db
+          .update(users)
+          .set({
+            uid: params.uid,
+            fullName: params.fullName || existingByEmail[0].fullName,
+            lastLoginAt: new Date(),
+            isSuperAdmin: existingByEmail[0].isSuperAdmin || shouldPromoteAdmin,
+          })
+          .where(eq(users.id, existingByEmail[0].id))
+          .returning();
+        return updated[0];
+      }
+
+      const result = await db
+        .insert(users)
+        .values({
           uid: params.uid,
-          fullName: params.fullName || existingByEmail[0].fullName,
-          lastLoginAt: new Date(),
-          isSuperAdmin: existingByEmail[0].isSuperAdmin || shouldPromoteAdmin,
-        })
-        .where(eq(users.id, existingByEmail[0].id))
-        .returning();
-      return updated[0];
-    }
-
-    const result = await db
-      .insert(users)
-      .values({
-        uid: params.uid,
-        email: emailLower,
-        fullName: params.fullName || emailLower.split('@')[0],
-        isSuperAdmin: shouldPromoteAdmin,
-        lastLoginAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: {
           email: emailLower,
           fullName: params.fullName || emailLower.split('@')[0],
+          isSuperAdmin: shouldPromoteAdmin,
           lastLoginAt: new Date(),
-        },
-      })
-      .returning();
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: {
+            email: emailLower,
+            fullName: params.fullName || emailLower.split('@')[0],
+            lastLoginAt: new Date(),
+          },
+        })
+        .returning();
 
-    return result[0];
+      return result[0];
+    });
   } catch (error) {
     wrapDbError('user synchronization', error);
   }
@@ -139,20 +146,22 @@ export async function syncAuthenticatedUser(params: {
 
 export async function ensureUserHasCompany(user: typeof users.$inferSelect) {
   try {
-    const existingRoles = await db
-      .select({
-        roleRow: userCompanyRoles,
-        company: companies,
-      })
-      .from(userCompanyRoles)
-      .innerJoin(companies, eq(userCompanyRoles.companyId, companies.id))
-      .where(
-        and(
-          eq(userCompanyRoles.userId, user.id),
-          eq(userCompanyRoles.status, 'active')
+    const existingRoles = await withDbRetry(() =>
+      db
+        .select({
+          roleRow: userCompanyRoles,
+          company: companies,
+        })
+        .from(userCompanyRoles)
+        .innerJoin(companies, eq(userCompanyRoles.companyId, companies.id))
+        .where(
+          and(
+            eq(userCompanyRoles.userId, user.id),
+            eq(userCompanyRoles.status, 'active')
+          )
         )
-      )
-      .orderBy(desc(userCompanyRoles.isDefault), companies.id);
+        .orderBy(desc(userCompanyRoles.isDefault), companies.id)
+    );
 
     if (existingRoles.length > 0) {
       return existingRoles;
@@ -1129,6 +1138,11 @@ export async function getDashboardAnalytics(companyId: number) {
       companyLrs,
       companyDiesel,
       companyExpenses,
+      companyFreightBills,
+      openAnomalies,
+      fastagQueue,
+      bpclQueue,
+      ledgerPnL,
     ] = await Promise.all([
       db.select().from(vehicles).where(eq(vehicles.companyId, companyId)),
       db.select().from(customers).where(eq(customers.companyId, companyId)),
@@ -1149,6 +1163,30 @@ export async function getDashboardAnalytics(companyId: number) {
         .from(vehicleExpenses)
         .where(eq(vehicleExpenses.companyId, companyId))
         .orderBy(desc(vehicleExpenses.expenseDate)),
+      db.select().from(freightBills).where(eq(freightBills.companyId, companyId)),
+      db
+        .select({ id: tripAnomalies.id, severity: tripAnomalies.severity })
+        .from(tripAnomalies)
+        .where(and(eq(tripAnomalies.companyId, companyId), eq(tripAnomalies.status, 'open'))),
+      db
+        .select({ id: fastagTransactions.id })
+        .from(fastagTransactions)
+        .where(
+          and(
+            eq(fastagTransactions.companyId, companyId),
+            eq(fastagTransactions.matchStatus, 'manual_queue')
+          )
+        ),
+      db
+        .select({ id: bpclTransactions.id })
+        .from(bpclTransactions)
+        .where(
+          and(
+            eq(bpclTransactions.companyId, companyId),
+            eq(bpclTransactions.matchStatus, 'manual_queue')
+          )
+        ),
+      computePostedLedgerPnL(companyId),
     ]);
 
     const num = (v: string | number | null | undefined) => {
@@ -1260,20 +1298,25 @@ export async function getDashboardAnalytics(companyId: number) {
         profit: Math.round((row.revenue - row.expenses) * 100) / 100,
       }));
 
-    // Vehicle-wise profitability
+    // Vehicle-wise profitability (separating Vehicle Loan EMI fixed costs clearly without double-counting)
     const vehicleProfitability = companyVehicles.map((v) => {
       const vLrs = companyLrs.filter((r) => r.vehicleId === v.id);
       const vDiesel = companyDiesel.filter((d) => d.vehicleId === v.id);
       const vExp = companyExpenses.filter((e) => e.vehicleId === v.id);
       const revenue = vLrs.reduce((s, r) => s + num(r.totalFreight), 0);
       const dieselCost = vDiesel.reduce((s, d) => s + num(d.totalAmount), 0);
-      const otherCost = vExp.reduce((s, e) => s + num(e.amount), 0);
+      const emiCost = vExp
+        .filter((e) => e.category === 'Vehicle Loan EMI')
+        .reduce((s, e) => s + num(e.amount), 0);
+      const otherCost = vExp
+        .filter((e) => e.category !== 'Vehicle Loan EMI')
+        .reduce((s, e) => s + num(e.amount), 0);
       const salaryCost = vLrs.reduce((s, r) => {
         if (r.unloadingStatus !== 'completed') return s;
         const drv = driverMap.get(r.driverId);
         return s + (drv && drv.salaryType === 'per_trip' ? num(drv.salaryRate) : 0);
       }, 0);
-      const totalCost = dieselCost + otherCost + salaryCost;
+      const totalCost = dieselCost + emiCost + otherCost + salaryCost;
       return {
         vehicleId: v.id,
         registrationNumber: v.registrationNumber,
@@ -1282,6 +1325,7 @@ export async function getDashboardAnalytics(companyId: number) {
         trips: vLrs.length,
         revenue,
         dieselCost,
+        emiCost,
         otherCost,
         salaryCost,
         totalCost,
@@ -1374,6 +1418,81 @@ export async function getDashboardAnalytics(companyId: number) {
     // Daily / Recent Transactions Feed
     const vehicleRegMap = new Map(companyVehicles.map((v) => [v.id, v.registrationNumber]));
     const customerNameMap = new Map(companyCustomers.map((c) => [c.id, c.customerName]));
+    const driverNameMap = new Map(companyDrivers.map((d) => [d.id, d.fullName]));
+
+    // e-Way Bill Validity Alerts (in-transit / pending unloading LRs expiring within 24h or expired)
+    const nowDt = new Date();
+    const ewayAlerts: Array<{
+      lrId: number;
+      lrNumber: string;
+      lrDate: string;
+      vehicleNumber: string;
+      driverName: string;
+      loadingStation: string;
+      destinationStation: string;
+      ewayBillNumber: string | null;
+      ewayBillDate: string | null;
+      ewayBillValidUntil: string;
+      status: 'expired' | 'expiring_soon';
+      hoursRemaining: number;
+      label: string;
+    }> = [];
+    for (const r of companyLrs) {
+      if (r.unloadingStatus === 'completed') continue;
+      if (!r.ewayBillValidUntil || !r.ewayBillValidUntil.trim()) continue;
+      const raw = r.ewayBillValidUntil.trim();
+      const norm = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:00` : raw;
+      const expDt = new Date(norm);
+      if (Number.isNaN(expDt.getTime())) continue;
+      const diffMs = expDt.getTime() - nowDt.getTime();
+      const hoursRemaining = Math.round((diffMs / (1000 * 60 * 60)) * 10) / 10;
+      if (diffMs < 0) {
+        const overdueHrs = Math.abs(hoursRemaining);
+        const overdueText =
+          overdueHrs >= 24
+            ? `${Math.floor(overdueHrs / 24)}d ${Math.round(overdueHrs % 24)}h overdue`
+            : `${Math.max(1, Math.round(overdueHrs))}h overdue`;
+        ewayAlerts.push({
+          lrId: r.id,
+          lrNumber: r.lrNumber,
+          lrDate: r.lrDate,
+          vehicleNumber: vehicleRegMap.get(r.vehicleId) || '-',
+          driverName: driverNameMap.get(r.driverId) || '-',
+          loadingStation: r.loadingStation,
+          destinationStation: r.destinationStation,
+          ewayBillNumber: r.ewayBillNumber || null,
+          ewayBillDate: r.ewayBillDate || null,
+          ewayBillValidUntil: raw,
+          status: 'expired',
+          hoursRemaining,
+          label: `Expired ${overdueText}`,
+        });
+      } else if (hoursRemaining <= 24) {
+        const leftText = hoursRemaining < 1 ? '<1h left' : `${Math.round(hoursRemaining)}h left`;
+        ewayAlerts.push({
+          lrId: r.id,
+          lrNumber: r.lrNumber,
+          lrDate: r.lrDate,
+          vehicleNumber: vehicleRegMap.get(r.vehicleId) || '-',
+          driverName: driverNameMap.get(r.driverId) || '-',
+          loadingStation: r.loadingStation,
+          destinationStation: r.destinationStation,
+          ewayBillNumber: r.ewayBillNumber || null,
+          ewayBillDate: r.ewayBillDate || null,
+          ewayBillValidUntil: raw,
+          status: 'expiring_soon',
+          hoursRemaining,
+          label: `Expiring in ${leftText}`,
+        });
+      }
+    }
+    ewayAlerts.sort((a, b) => a.hoursRemaining - b.hoursRemaining);
+    const ewayBillAlerts = {
+      expiredCount: ewayAlerts.filter((a) => a.status === 'expired').length,
+      expiring24hCount: ewayAlerts.filter((a) => a.status === 'expiring_soon').length,
+      totalAlertCount: ewayAlerts.length,
+      alerts: ewayAlerts,
+    };
 
     const recentTransactions = [
       ...companyLrs.slice(0, 8).map((r) => ({
@@ -1413,6 +1532,26 @@ export async function getDashboardAnalytics(companyId: number) {
       .sort((a, b) => b.date.localeCompare(a.date))
       .slice(0, 12);
 
+    const unpostedDieselCount = companyDiesel.filter((d) => !d.voucherId).length;
+    const unpostedExpenseCount = companyExpenses.filter((e) => !e.voucherId).length;
+    const unpostedFreightBillCount = companyFreightBills.filter((b) => !b.voucherId).length;
+    const accountingReconciliation = {
+      operationalRevenue: Math.round(totalFreightRevenue * 100) / 100,
+      ledgerIncome: ledgerPnL.totalIncome,
+      operationalExpenses: Math.round(totalExpenses * 100) / 100,
+      ledgerExpense: ledgerPnL.totalExpense,
+      operationalNetProfit: Math.round(netProfit * 100) / 100,
+      ledgerNetProfit: ledgerPnL.netProfit,
+      netProfitVariance: Math.round((netProfit - ledgerPnL.netProfit) * 100) / 100,
+      postedVoucherCount: ledgerPnL.voucherCount,
+      unpostedDieselCount,
+      unpostedExpenseCount,
+      unpostedFreightBillCount,
+      openAnomaliesCount: openAnomalies.length,
+      highSeverityAnomaliesCount: openAnomalies.filter((a) => a.severity === 'high').length,
+      manualQueueCount: fastagQueue.length + bpclQueue.length,
+    };
+
     return {
       kpis: {
         totalVehicles,
@@ -1424,6 +1563,9 @@ export async function getDashboardAnalytics(companyId: number) {
         totalFreightRevenue,
         totalExpenses,
         netProfit,
+        ledgerIncome: ledgerPnL.totalIncome,
+        ledgerExpense: ledgerPnL.totalExpense,
+        ledgerNetProfit: ledgerPnL.netProfit,
         totalDieselSpend,
         totalDieselLitres,
         driverSalaryExpense,
@@ -1434,15 +1576,20 @@ export async function getDashboardAnalytics(companyId: number) {
         pendingLrBillingValue,
         pendingUnloadingCount,
         driverAdvances,
+        openAnomaliesCount: openAnomalies.length,
+        manualQueueCount: fastagQueue.length + bpclQueue.length,
         totalCustomers: companyCustomers.length,
         totalDrivers: companyDrivers.length,
         totalSuppliers: companySuppliers.length,
       },
+      ledgerPnL,
+      accountingReconciliation,
       monthlyTrend,
       vehicleProfitability,
       customerPerformance,
       expenseByCategory,
       complianceAlerts: alerts,
+      ewayBillAlerts,
       recentTransactions,
     };
   } catch (error) {

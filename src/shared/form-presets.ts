@@ -1,15 +1,18 @@
 import {
+  BuiltinAutoFillTriggerMeta,
   EntryLayoutConfig,
   ERP_FORM_MODULES,
   ErpFormModuleKey,
   FormFieldConfig,
   FormLayoutTemplate,
+  isVisualHelperFieldType,
   ListColumnConfig,
   ListLayoutConfig,
   PrintFieldConfig,
   PrintLayoutConfig,
   PrintSectionConfig,
 } from './form-config-types';
+import { validateBuiltinFormulas } from './formula-engine';
 
 export interface SystemTemplateDefinition {
   moduleKey: ErpFormModuleKey;
@@ -52,15 +55,21 @@ export function buildDefaultListConfig(moduleKey: ErpFormModuleKey): ListLayoutC
           col('lrDateNo', 'LR No. & Date', 1, { lockedVisible: true }),
           col('vehicleDriver', 'Vehicle & Driver', 2),
           col('partiesRoute', 'Customer / Consignor & Route', 3),
-          col('portRefs', 'Vessel / FO / Tank / BE', 4),
-          col('weights', 'Loaded / Unloaded (MT)', 5, { align: 'right' }),
-          col('shortage', 'Shortage (MT)', 6, { align: 'right' }),
-          col('freight', 'Freight (₹)', 7, { align: 'right' }),
-          col('unloadingStatus', 'Unloading', 8),
-          col('consignee', 'Consignee', 9, { visible: false }),
-          col('productName', 'Product / Material', 10, { visible: false }),
-          col('billingStatus', 'Billing Status', 11, { visible: false }),
-          col('remarks', 'Remarks', 12, { visible: false }),
+          col('roundTripKm', 'Round-Trip KM', 4, { align: 'right' }),
+          col('portRefs', 'Vessel / FO / Tank / BE', 5, { visible: false }),
+          col('weights', 'Loaded / Unloaded (MT)', 6, { align: 'right' }),
+          col('shortage', 'Shortage (MT)', 7, { align: 'right' }),
+          col('freight', 'Rate & Freight (₹)', 8, { align: 'right' }),
+          col('unloadingStatus', 'Unloading', 9),
+          col('podStatus', 'POD / Return', 10),
+          col('billingStatus', 'Billing Status', 11),
+          col('integrityStatus', 'Integrity', 12, { align: 'center' }),
+          col('attachments', 'Docs', 13, { align: 'center' }),
+          col('vehicleOwner', 'Vehicle Owner', 14, { visible: false }),
+          col('branchFy', 'FY / Branch', 15, { visible: false }),
+          col('consignee', 'Consignee', 16, { visible: false }),
+          col('productName', 'Product / Material', 17, { visible: false }),
+          col('remarks', 'Remarks', 18, { visible: false }),
         ],
       };
     case 'unloading':
@@ -74,8 +83,12 @@ export function buildDefaultListConfig(moduleKey: ErpFormModuleKey): ListLayoutC
           col('shortage', 'Shortage (MT)', 6, { align: 'right' }),
           col('unloadingDate', 'Unloading Date', 7),
           col('unloadingStatus', 'Unloading Status', 8),
-          col('freight', 'Freight (₹)', 9, { visible: false, align: 'right' }),
-          col('remarks', 'Remarks', 10, { visible: false }),
+          col('podStatus', 'POD / Return', 9),
+          col('integrityStatus', 'Integrity', 10, { align: 'center' }),
+          col('attachments', 'Docs', 11, { align: 'center' }),
+          col('freight', 'Freight (₹)', 12, { visible: false, align: 'right' }),
+          col('billingStatus', 'Billing Status', 13, { visible: false }),
+          col('remarks', 'Remarks', 14, { visible: false }),
         ],
       };
     case 'diesel_entry':
@@ -158,12 +171,13 @@ export function buildDefaultListConfig(moduleKey: ErpFormModuleKey): ListLayoutC
         columns: [
           col('registrationNumber', 'Vehicle Reg. No.', 1, { lockedVisible: true }),
           col('ownerCapacity', 'Owner / Capacity', 2),
-          col('insuranceExpiry', 'Insurance', 3),
-          col('fitnessExpiry', 'Fitness', 4),
-          col('permitPuc', 'Permit / PUC', 5),
-          col('fastag', 'FASTag', 6),
-          col('fuelType', 'Fuel Type', 7, { visible: false }),
-          col('status', 'Status', 8),
+          col('mileageCategory', 'Mileage / Axle', 3),
+          col('insuranceExpiry', 'Insurance', 4),
+          col('fitnessExpiry', 'Fitness', 5),
+          col('permitPuc', 'Permit / PUC', 6),
+          col('fastag', 'FASTag', 7),
+          col('fuelType', 'Fuel Type', 8, { visible: false }),
+          col('status', 'Status', 9),
         ],
       };
     case 'driver_master':
@@ -986,7 +1000,8 @@ function buildVehicleMasterPresets(): SystemTemplateDefinition[] {
     formStyleVariant: 'standard',
     sections: [
       { id: 'v_sec_basic', title: 'Fleet Identification & Ownership', order: 1, columns: 2, spacing: 'normal', visible: true },
-      { id: 'v_sec_comp', title: 'Compliance Expiries & FASTag', order: 2, columns: 2, spacing: 'normal', visible: true },
+      { id: 'v_sec_fuel', title: 'Fuel Mileage & Toll Axle Profile', order: 2, columns: 3, spacing: 'normal', visible: true },
+      { id: 'v_sec_comp', title: 'Compliance Expiries & FASTag', order: 3, columns: 2, spacing: 'normal', visible: true },
     ],
     fields: [
       { key: 'registrationNumber', label: 'Registration No.', defaultLabel: 'Registration No.', fieldType: 'text', sectionId: 'v_sec_basic', order: 1, colSpan: 6, align: 'left', visible: true, required: true, lockedVisible: true },
@@ -998,12 +1013,15 @@ function buildVehicleMasterPresets(): SystemTemplateDefinition[] {
       { key: 'status', label: 'Fleet Status', defaultLabel: 'Fleet Status', fieldType: 'select', sectionId: 'v_sec_basic', order: 7, colSpan: 4, align: 'left', visible: true, required: false },
       { key: 'chassisNumber', label: 'Chassis No.', defaultLabel: 'Chassis No.', fieldType: 'text', sectionId: 'v_sec_basic', order: 8, colSpan: 6, align: 'left', visible: true, required: false },
       { key: 'engineNumber', label: 'Engine No.', defaultLabel: 'Engine No.', fieldType: 'text', sectionId: 'v_sec_basic', order: 9, colSpan: 6, align: 'left', visible: true, required: false },
-      { key: 'insuranceExpiry', label: 'Insurance Expiry', defaultLabel: 'Insurance Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 10, colSpan: 6, align: 'left', visible: true, required: false },
-      { key: 'fitnessExpiry', label: 'Fitness (FC) Expiry', defaultLabel: 'Fitness (FC) Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 11, colSpan: 6, align: 'left', visible: true, required: false },
-      { key: 'permitExpiry', label: 'National Permit Expiry', defaultLabel: 'National Permit Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 12, colSpan: 6, align: 'left', visible: true, required: false },
-      { key: 'pucExpiry', label: 'PUC Expiry', defaultLabel: 'PUC Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 13, colSpan: 6, align: 'left', visible: true, required: false },
-      { key: 'fastagId', label: 'FASTag Tag ID', defaultLabel: 'FASTag Tag ID', fieldType: 'text', sectionId: 'v_sec_comp', order: 14, colSpan: 6, align: 'left', visible: true, required: false },
-      { key: 'fastagBank', label: 'FASTag Bank', defaultLabel: 'FASTag Bank', fieldType: 'text', sectionId: 'v_sec_comp', order: 15, colSpan: 6, align: 'left', visible: true, required: false },
+      { key: 'loadedMileageKmpl', label: 'Loaded Mileage (KM/L)', defaultLabel: 'Loaded Mileage (KM/L)', fieldType: 'decimal', sectionId: 'v_sec_fuel', order: 10, colSpan: 4, align: 'right', visible: true, required: false, placeholder: 'e.g. 3.20' },
+      { key: 'emptyMileageKmpl', label: 'Empty Mileage (KM/L)', defaultLabel: 'Empty Mileage (KM/L)', fieldType: 'decimal', sectionId: 'v_sec_fuel', order: 11, colSpan: 4, align: 'right', visible: true, required: false, placeholder: 'e.g. 4.50' },
+      { key: 'tollCategory', label: 'Axle / Toll Category', defaultLabel: 'Axle / Toll Category', fieldType: 'select', sectionId: 'v_sec_fuel', order: 12, colSpan: 4, align: 'left', visible: true, required: false },
+      { key: 'insuranceExpiry', label: 'Insurance Expiry', defaultLabel: 'Insurance Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 13, colSpan: 6, align: 'left', visible: true, required: false },
+      { key: 'fitnessExpiry', label: 'Fitness (FC) Expiry', defaultLabel: 'Fitness (FC) Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 14, colSpan: 6, align: 'left', visible: true, required: false },
+      { key: 'permitExpiry', label: 'National Permit Expiry', defaultLabel: 'National Permit Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 15, colSpan: 6, align: 'left', visible: true, required: false },
+      { key: 'pucExpiry', label: 'PUC Expiry', defaultLabel: 'PUC Expiry', fieldType: 'date', sectionId: 'v_sec_comp', order: 16, colSpan: 6, align: 'left', visible: true, required: false },
+      { key: 'fastagId', label: 'FASTag Tag ID', defaultLabel: 'FASTag Tag ID', fieldType: 'text', sectionId: 'v_sec_comp', order: 17, colSpan: 6, align: 'left', visible: true, required: false },
+      { key: 'fastagBank', label: 'FASTag Bank', defaultLabel: 'FASTag Bank', fieldType: 'text', sectionId: 'v_sec_comp', order: 18, colSpan: 6, align: 'left', visible: true, required: false },
     ],
   };
 
@@ -1292,6 +1310,7 @@ function buildConsignorConsigneePresets(): SystemTemplateDefinition[] {
     formStyleVariant: 'standard',
     sections: [
       { id: 'cc_sec_main', title: 'Consignor / Consignee Party Details', order: 1, columns: 2, spacing: 'normal', visible: true },
+      { id: 'cc_sec_map', title: 'Smart Plant / Delivery Location Mapping (Optional)', order: 2, columns: 2, spacing: 'normal', visible: true },
     ],
     fields: [
       { key: 'name', label: 'Party Name', defaultLabel: 'Party Name', fieldType: 'text', sectionId: 'cc_sec_main', order: 1, colSpan: 6, align: 'left', visible: true, required: true, lockedVisible: true },
@@ -1304,6 +1323,10 @@ function buildConsignorConsigneePresets(): SystemTemplateDefinition[] {
       { key: 'contactPerson', label: 'Contact Person', defaultLabel: 'Contact Person', fieldType: 'text', sectionId: 'cc_sec_main', order: 8, colSpan: 6, align: 'left', visible: true, required: false },
       { key: 'address', label: 'Address', defaultLabel: 'Address', fieldType: 'textarea', sectionId: 'cc_sec_main', order: 9, colSpan: 12, minHeightPx: 56, align: 'left', visible: true, required: false },
       { key: 'status', label: 'Status', defaultLabel: 'Status', fieldType: 'select', sectionId: 'cc_sec_main', order: 10, colSpan: 6, align: 'left', visible: false, required: false },
+      { key: 'mapAddress', label: 'Exact Map / Plant Address', defaultLabel: 'Exact Map / Plant Address', fieldType: 'text', sectionId: 'cc_sec_map', order: 11, colSpan: 12, align: 'left', visible: true, required: false, placeholder: 'e.g. GIDC Phase III, Vatva, Ahmedabad, Gujarat' },
+      { key: 'landmark', label: 'Landmark / Gate / Terminal', defaultLabel: 'Landmark / Gate / Terminal', fieldType: 'text', sectionId: 'cc_sec_map', order: 12, colSpan: 12, align: 'left', visible: true, required: false, placeholder: 'e.g. Near Gate 2, Industrial Estate' },
+      { key: 'latitude', label: 'Latitude (Optional)', defaultLabel: 'Latitude (Optional)', fieldType: 'decimal', sectionId: 'cc_sec_map', order: 13, colSpan: 6, align: 'right', visible: true, required: false, placeholder: 'e.g. 22.968500' },
+      { key: 'longitude', label: 'Longitude (Optional)', defaultLabel: 'Longitude (Optional)', fieldType: 'decimal', sectionId: 'cc_sec_map', order: 14, colSpan: 6, align: 'right', visible: true, required: false, placeholder: 'e.g. 72.642300' },
     ],
   };
 
@@ -1759,11 +1782,12 @@ export function applyCoreFieldProtections(
   const fields = config.fields.map((f) => {
     const isLockedVis = lockVis.has(f.key);
     const isLockedReq = lockReq.has(f.key);
+    const isHelper = isVisualHelperFieldType(f.fieldType);
     if (isLockedVis) protectedSectionIds.add(f.sectionId);
     return {
       ...f,
       visible: isLockedVis ? true : f.visible,
-      required: isLockedReq ? true : f.required,
+      required: isHelper ? false : isLockedReq ? true : f.required,
       lockedVisible: isLockedVis || Boolean(f.lockedVisible),
       lockedRequired: isLockedReq || Boolean(f.lockedRequired),
     };
@@ -1861,6 +1885,14 @@ export function validateProtectedFormTemplate(
           error: `${name}: Mandatory core field "${f?.label || key}" must remain Required.`,
         };
       }
+    }
+
+    const formulaCheck = validateBuiltinFormulas(cfg.fields);
+    if (!formulaCheck.valid) {
+      return {
+        valid: false,
+        error: `${name}: ${formulaCheck.error}`,
+      };
     }
   }
 
@@ -2018,6 +2050,7 @@ export function mergeMissingListColumns(
   for (const src of [entryConfig, editConfig]) {
     if (!src?.fields) continue;
     for (const f of src.fields) {
+      if (isVisualHelperFieldType(f.fieldType)) continue;
       if ((f.isCustom || f.key.startsWith('cf_')) && !customFieldMap.has(f.key)) {
         customFieldMap.set(f.key, f);
       }
@@ -2036,6 +2069,7 @@ export function mergeMissingListColumns(
           isCustom: true,
         })
       );
+      baseCols[baseCols.length - 1].fieldType = cf.fieldType;
     }
     return { columns: baseCols };
   }
@@ -2064,6 +2098,7 @@ export function mergeMissingListColumns(
       align: c.align || cf?.align || def?.align || 'left',
       lockedVisible,
       isCustom: isCustomCol || undefined,
+      fieldType: cf?.fieldType || c.fieldType,
     });
   }
 
@@ -2079,13 +2114,13 @@ export function mergeMissingListColumns(
 
   for (const cf of customFieldMap.values()) {
     if (!seen.has(cf.key)) {
-      columns.push(
-        col(cf.key, cf.label, columns.length + 1, {
-          visible: true,
-          align: cf.align || 'left',
-          isCustom: true,
-        })
-      );
+      const nextCol = col(cf.key, cf.label, columns.length + 1, {
+        visible: true,
+        align: cf.align || 'left',
+        isCustom: true,
+      });
+      nextCol.fieldType = cf.fieldType;
+      columns.push(nextCol);
       seen.add(cf.key);
     }
   }
@@ -2115,4 +2150,298 @@ export function buildFallbackTemplate(moduleKey: ErpFormModuleKey, companyId = 0
     printConfig: cloneDeep(def.printConfig),
     listConfig: cloneDeep(def.listConfig),
   };
+}
+
+const RECENT_LR_PROPERTIES = [
+  { key: 'lrNumber', label: 'LR No.' },
+  { key: 'lrDate', label: 'LR Date' },
+  { key: 'loadingStation', label: 'From Station (Loading)' },
+  { key: 'destinationStation', label: 'To Station (Destination)' },
+  { key: 'route', label: 'Route (From → To)' },
+  { key: 'productName', label: 'Product / Material' },
+  { key: 'vehicleNumber', label: 'Vehicle No.' },
+  { key: 'driverName', label: 'Driver Name' },
+  { key: 'customerName', label: 'Billing Customer' },
+  { key: 'consignorName', label: 'Consignor' },
+  { key: 'consigneeName', label: 'Consignee' },
+  { key: 'netWeight', label: 'Net Weight (MT)' },
+  { key: 'totalFreight', label: 'Total Freight (₹)' },
+  { key: 'poNumber', label: 'PO / DO No.' },
+  { key: 'freightOrderNumber', label: 'Freight Order No.' },
+  { key: 'unloadingStatus', label: 'Unloading Status' },
+  { key: 'podStatus', label: 'POD Status' },
+];
+
+const RECENT_DIESEL_PROPERTIES = [
+  { key: 'entryDate', label: 'Diesel Date' },
+  { key: 'pumpName', label: 'Fuel Pump Name' },
+  { key: 'quantityLitres', label: 'Quantity (Litres)' },
+  { key: 'ratePerLitre', label: 'Rate / Litre (₹)' },
+  { key: 'totalAmount', label: 'Total Fuel Amount (₹)' },
+  { key: 'odometerReading', label: 'Last Odometer (KM)' },
+  { key: 'invoiceNumber', label: 'Diesel Slip / Invoice No.' },
+];
+
+const VEHICLE_MASTER_PROPERTIES = [
+  { key: 'registrationNumber', label: 'Registration No.' },
+  { key: 'vehicleType', label: 'Vehicle Type' },
+  { key: 'ownershipType', label: 'Ownership Type' },
+  { key: 'ownerName', label: 'Owner Name' },
+  { key: 'capacityMt', label: 'Capacity (MT)' },
+  { key: 'fastagId', label: 'FASTag ID' },
+  { key: 'fastagBank', label: 'FASTag Bank' },
+  { key: 'fuelType', label: 'Fuel Type' },
+  { key: 'insuranceExpiry', label: 'Insurance Expiry Date' },
+  { key: 'fitnessExpiry', label: 'Fitness Expiry Date' },
+  { key: 'permitExpiry', label: 'Permit Expiry Date' },
+  { key: 'assignedDriverId', label: 'Assigned Driver ID' },
+  { key: 'assignedDriverName', label: 'Assigned Driver Name' },
+  { key: 'assignedDriverMobile', label: 'Assigned Driver Mobile' },
+  { key: 'assignedDriverLicence', label: 'Assigned Driver Licence No.' },
+];
+
+const VEHICLE_AUTOFILL_TRIGGER: BuiltinAutoFillTriggerMeta = {
+  triggerField: 'vehicleId',
+  triggerLabel: 'Vehicle / Tanker',
+  sourceModuleKey: 'vehicles',
+  sourceModuleLabel: 'Vehicle Master',
+  sourceProperties: [
+    ...VEHICLE_MASTER_PROPERTIES,
+    { key: 'latestLrNumber', label: 'Most Recent LR No.' },
+    { key: 'latestLrRoute', label: 'Most Recent LR Route' },
+    { key: 'latestLrProduct', label: 'Most Recent LR Product' },
+  ],
+  sources: [
+    {
+      sourceKey: 'most_recent_lr_by_vehicle',
+      label: 'Most Recent LR of this Vehicle (LR Entry)',
+      description: 'Automatically looks up the latest LR / Bilty recorded for the selected vehicle.',
+      kind: 'recent_transaction',
+      sourceProperties: RECENT_LR_PROPERTIES,
+    },
+    {
+      sourceKey: 'vehicles',
+      label: 'Vehicle Master Record',
+      description: 'Reads vehicle specs, owner, FASTag, expiries, and currently assigned driver.',
+      kind: 'master',
+      sourceProperties: VEHICLE_MASTER_PROPERTIES,
+    },
+    {
+      sourceKey: 'most_recent_diesel_by_vehicle',
+      label: 'Most Recent Diesel Entry of this Vehicle',
+      description: 'Looks up the last fuel slip, pump, rate, and odometer reading for this vehicle.',
+      kind: 'recent_transaction',
+      sourceProperties: RECENT_DIESEL_PROPERTIES,
+    },
+  ],
+};
+
+const CUSTOMER_MASTER_PROPERTIES = [
+  { key: 'customerName', label: 'Customer Name' },
+  { key: 'companyName', label: 'Company Legal Name' },
+  { key: 'gstin', label: 'GSTIN' },
+  { key: 'pan', label: 'PAN' },
+  { key: 'mobile', label: 'Mobile' },
+  { key: 'email', label: 'Email' },
+  { key: 'contactPerson', label: 'Contact Person' },
+  { key: 'paymentTermsDays', label: 'Credit Terms (Days)' },
+  { key: 'creditLimit', label: 'Credit Limit (₹)' },
+  { key: 'billingAddress', label: 'Billing Address' },
+  { key: 'address', label: 'Office Address' },
+];
+
+const CUSTOMER_AUTOFILL_TRIGGER: BuiltinAutoFillTriggerMeta = {
+  triggerField: 'customerId',
+  triggerLabel: 'Billing Customer',
+  sourceModuleKey: 'customers',
+  sourceModuleLabel: 'Customer Master',
+  sourceProperties: CUSTOMER_MASTER_PROPERTIES,
+  sources: [
+    {
+      sourceKey: 'customers',
+      label: 'Customer Master Record',
+      description: 'Reads GSTIN, PAN, contact details, billing address, and credit terms.',
+      kind: 'master',
+      sourceProperties: CUSTOMER_MASTER_PROPERTIES,
+    },
+    {
+      sourceKey: 'most_recent_lr_by_customer',
+      label: 'Most Recent LR of this Customer (LR Entry)',
+      description: 'Reads the latest LR number, route, product, or freight rate for this customer.',
+      kind: 'recent_transaction',
+      sourceProperties: RECENT_LR_PROPERTIES,
+    },
+  ],
+};
+
+const SUPPLIER_MASTER_PROPERTIES = [
+  { key: 'supplierName', label: 'Supplier Name' },
+  { key: 'supplierType', label: 'Supplier Type' },
+  { key: 'gstin', label: 'GSTIN' },
+  { key: 'mobile', label: 'Mobile' },
+  { key: 'email', label: 'Email' },
+  { key: 'contactPerson', label: 'Contact Person' },
+  { key: 'address', label: 'Address' },
+  { key: 'paymentTermsDays', label: 'Credit Terms (Days)' },
+];
+
+const SUPPLIER_AUTOFILL_TRIGGER: BuiltinAutoFillTriggerMeta = {
+  triggerField: 'supplierId',
+  triggerLabel: 'Supplier / Pump',
+  sourceModuleKey: 'suppliers',
+  sourceModuleLabel: 'Supplier Master',
+  sourceProperties: SUPPLIER_MASTER_PROPERTIES,
+  sources: [
+    {
+      sourceKey: 'suppliers',
+      label: 'Supplier & Pump Master Record',
+      description: 'Reads supplier GSTIN, contact details, address, and credit terms.',
+      kind: 'master',
+      sourceProperties: SUPPLIER_MASTER_PROPERTIES,
+    },
+  ],
+};
+
+const DRIVER_MASTER_PROPERTIES = [
+  { key: 'fullName', label: 'Driver Full Name' },
+  { key: 'fatherName', label: "Father's Name" },
+  { key: 'mobile', label: 'Mobile' },
+  { key: 'licenceNumber', label: 'Licence No.' },
+  { key: 'licenceExpiry', label: 'Licence Expiry Date' },
+  { key: 'salaryType', label: 'Salary Type' },
+  { key: 'salaryRate', label: 'Salary Rate (₹)' },
+  { key: 'assignedVehicleNumber', label: 'Assigned Vehicle Reg. No.' },
+];
+
+const DRIVER_AUTOFILL_TRIGGER: BuiltinAutoFillTriggerMeta = {
+  triggerField: 'driverId',
+  triggerLabel: 'Driver',
+  sourceModuleKey: 'drivers',
+  sourceModuleLabel: 'Driver Master',
+  sourceProperties: DRIVER_MASTER_PROPERTIES,
+  sources: [
+    {
+      sourceKey: 'drivers',
+      label: 'Driver Master Record',
+      description: 'Reads driver KYC, mobile, licence details, salary, and assigned vehicle.',
+      kind: 'master',
+      sourceProperties: DRIVER_MASTER_PROPERTIES,
+    },
+    {
+      sourceKey: 'most_recent_lr_by_driver',
+      label: 'Most Recent LR of this Driver (LR Entry)',
+      description: 'Looks up the latest LR / trip driven by this driver.',
+      kind: 'recent_transaction',
+      sourceProperties: RECENT_LR_PROPERTIES,
+    },
+  ],
+};
+
+const PARTY_MASTER_PROPERTIES = [
+  { key: 'name', label: 'Party Name' },
+  { key: 'city', label: 'City' },
+  { key: 'gstin', label: 'GSTIN' },
+  { key: 'mobile', label: 'Mobile' },
+  { key: 'contactPerson', label: 'Contact Person' },
+  { key: 'address', label: 'Address' },
+  { key: 'linkedCustomerId', label: 'Linked Billing Customer ID' },
+  { key: 'linkedCustomerName', label: 'Linked Billing Customer Name' },
+  { key: 'linkedCustomerGstin', label: 'Linked Billing Customer GSTIN' },
+];
+
+const CONSIGNOR_AUTOFILL_TRIGGER: BuiltinAutoFillTriggerMeta = {
+  triggerField: 'consignorId',
+  triggerLabel: 'Consignor (Sender)',
+  sourceModuleKey: 'consignors_consignees',
+  sourceModuleLabel: 'Consignor / Consignee Master',
+  sourceProperties: PARTY_MASTER_PROPERTIES,
+  sources: [
+    {
+      sourceKey: 'consignors_consignees',
+      label: 'Consignor Master Record',
+      description: 'Reads consignor GSTIN, city, address, and linked billing customer.',
+      kind: 'master',
+      sourceProperties: PARTY_MASTER_PROPERTIES,
+    },
+    {
+      sourceKey: 'most_recent_lr_by_consignor',
+      label: 'Most Recent LR of this Consignor (LR Entry)',
+      description: 'Looks up the latest LR created for this consignor.',
+      kind: 'recent_transaction',
+      sourceProperties: RECENT_LR_PROPERTIES,
+    },
+  ],
+};
+
+const CONSIGNEE_AUTOFILL_TRIGGER: BuiltinAutoFillTriggerMeta = {
+  triggerField: 'consigneeId',
+  triggerLabel: 'Consignee (Receiver)',
+  sourceModuleKey: 'consignors_consignees',
+  sourceModuleLabel: 'Consignor / Consignee Master',
+  sourceProperties: PARTY_MASTER_PROPERTIES,
+  sources: [
+    {
+      sourceKey: 'consignors_consignees',
+      label: 'Consignee Master Record',
+      description: 'Reads consignee GSTIN, city, address, and linked billing customer.',
+      kind: 'master',
+      sourceProperties: PARTY_MASTER_PROPERTIES,
+    },
+    {
+      sourceKey: 'most_recent_lr_by_consignee',
+      label: 'Most Recent LR of this Consignee (LR Entry)',
+      description: 'Looks up the latest LR created for this consignee.',
+      kind: 'recent_transaction',
+      sourceProperties: RECENT_LR_PROPERTIES,
+    },
+  ],
+};
+
+export function getSupportedAutoFillTriggersForModule(
+  moduleKey: ErpFormModuleKey
+): BuiltinAutoFillTriggerMeta[] {
+  switch (moduleKey) {
+    case 'loading':
+    case 'lr_entry':
+      return [
+        VEHICLE_AUTOFILL_TRIGGER,
+        CUSTOMER_AUTOFILL_TRIGGER,
+        CONSIGNOR_AUTOFILL_TRIGGER,
+        CONSIGNEE_AUTOFILL_TRIGGER,
+      ];
+    case 'diesel_entry':
+      return [
+        VEHICLE_AUTOFILL_TRIGGER,
+        DRIVER_AUTOFILL_TRIGGER,
+        SUPPLIER_AUTOFILL_TRIGGER,
+      ];
+    case 'vehicle_expense':
+      return [VEHICLE_AUTOFILL_TRIGGER];
+    case 'billing':
+      return [CUSTOMER_AUTOFILL_TRIGGER];
+    case 'purchase_bill':
+      return [SUPPLIER_AUTOFILL_TRIGGER, VEHICLE_AUTOFILL_TRIGGER];
+    case 'voucher_entry':
+      return [SUPPLIER_AUTOFILL_TRIGGER, CUSTOMER_AUTOFILL_TRIGGER];
+    case 'freight_rates':
+      return [CUSTOMER_AUTOFILL_TRIGGER];
+    case 'consignor_consignee':
+      return [
+        {
+          ...CUSTOMER_AUTOFILL_TRIGGER,
+          triggerField: 'linkedCustomerId',
+          triggerLabel: 'Linked Billing Customer',
+        },
+      ];
+    case 'driver_master':
+      return [
+        {
+          ...VEHICLE_AUTOFILL_TRIGGER,
+          triggerField: 'assignedVehicleId',
+          triggerLabel: 'Assigned Vehicle',
+        },
+      ];
+    default:
+      return [];
+  }
 }

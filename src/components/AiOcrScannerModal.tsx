@@ -129,6 +129,7 @@ const MODULE_FIELD_SPECS: Record<OcrModuleKey, FieldSpec[]> = {
     { key: 'freightRate', label: 'Freight Rate (₹)', type: 'number' },
     { key: 'poNumber', label: 'PO Number' },
     { key: 'gatePassNumber', label: 'Gate Pass No' },
+    { key: 'additionalDocDetails', label: 'Additional Doc Details' },
     { key: 'remarks', label: 'Remarks' },
   ],
   purchase_bill: [
@@ -221,7 +222,7 @@ export function AiOcrButton({
     <button
       type="button"
       onClick={onClick}
-      className={`inline-flex items-center gap-1.5 font-semibold rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 hover:border-indigo-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+      className={`inline-flex items-center gap-1.5 font-semibold rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 hover:border-indigo-300 dark:hover:border-indigo-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
         compact ? 'px-2.5 py-1.5 text-[11px]' : 'px-3.5 py-2 text-xs'
       }`}
     >
@@ -582,17 +583,19 @@ export function AiOcrScannerModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-2 sm:p-5">
-      <div className="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-2 sm:p-5">
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
               <Sparkles className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="font-display text-base font-bold text-slate-900 truncate">{title}</h2>
-              <p className="text-xs text-slate-600 truncate">
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-slate-100 truncate">
+                {title}
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
                 {subtitle ||
                   'Smart title-based extraction · Automatic Master matching & fuzzy mapping memory · Review & confirm before saving'}
               </p>
@@ -601,7 +604,7 @@ export function AiOcrScannerModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-slate-400 hover:text-slate-700 rounded-md cursor-pointer shrink-0"
+            className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-md cursor-pointer shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
@@ -610,7 +613,7 @@ export function AiOcrScannerModal({
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
           {error && (
-            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex flex-wrap items-center justify-between gap-2">
+            <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-start gap-2 min-w-0 flex-1">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{error}</span>
@@ -638,7 +641,7 @@ export function AiOcrScannerModal({
                   e.preventDefault();
                   void handleFilesSelected(e.dataTransfer.files);
                 }}
-                className="border-2 border-dashed border-indigo-200 hover:border-indigo-400 bg-indigo-50/30 rounded-xl p-8 text-center cursor-pointer transition-colors"
+                className="border-2 border-dashed border-indigo-200 dark:border-indigo-800/70 hover:border-indigo-400 dark:hover:border-indigo-600 bg-indigo-50/30 dark:bg-indigo-950/20 rounded-xl p-8 text-center cursor-pointer transition-colors"
               >
                 <input
                   ref={fileInputRef}
@@ -651,13 +654,13 @@ export function AiOcrScannerModal({
                     e.target.value = '';
                   }}
                 />
-                <div className="w-12 h-12 rounded-xl bg-indigo-100 text-indigo-700 flex items-center justify-center mx-auto mb-3">
+                <div className="w-12 h-12 rounded-xl bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-400 flex items-center justify-center mx-auto mb-3">
                   <Upload className="w-6 h-6" />
                 </div>
-                <div className="text-sm font-semibold text-slate-900">
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Drop or Select Transport Documents (Bilty, Loading Memo, Weighbridge Slip, Invoice, PDF)
                 </div>
-                <p className="text-xs text-slate-500 mt-1">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   Up to 8 files per batch (PNG, JPEG, WebP, PDF · max 4 MB each). OCR reads labels semantically across any document layout and previews before saving.
                 </p>
               </div>
@@ -665,13 +668,13 @@ export function AiOcrScannerModal({
               {files.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-700">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                       Selected Documents ({files.length}/8)
                     </span>
                     <button
                       type="button"
                       onClick={() => setFiles([])}
-                      className="text-xs text-slate-500 hover:text-red-700 cursor-pointer"
+                      className="text-xs text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 cursor-pointer"
                     >
                       Clear all
                     </button>
@@ -680,9 +683,9 @@ export function AiOcrScannerModal({
                     {files.map((f) => (
                       <div
                         key={f.id}
-                        className="relative group rounded-lg border border-slate-200 bg-slate-50 overflow-hidden"
+                        className="relative group rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 overflow-hidden"
                       >
-                        <div className="h-24 flex items-center justify-center bg-white border-b border-slate-200 overflow-hidden">
+                        <div className="h-24 flex items-center justify-center bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 overflow-hidden">
                           {f.mimeType.startsWith('image/') ? (
                             <img
                               src={f.dataUrl}
@@ -690,20 +693,20 @@ export function AiOcrScannerModal({
                               className="w-full h-full object-cover"
                             />
                           ) : (
-                            <div className="flex flex-col items-center gap-1 text-rose-600">
+                            <div className="flex flex-col items-center gap-1 text-rose-600 dark:text-rose-400">
                               <FileText className="w-7 h-7" />
                               <span className="text-[10px] font-semibold">PDF</span>
                             </div>
                           )}
                         </div>
                         <div className="p-2 flex items-center justify-between gap-1">
-                          <span className="text-[11px] font-medium text-slate-700 truncate" title={f.fileName}>
+                          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300 truncate" title={f.fileName}>
                             {f.fileName}
                           </span>
                           <button
                             type="button"
                             onClick={() => setFiles((prev) => prev.filter((x) => x.id !== f.id))}
-                            className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
+                            className="text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer shrink-0"
                             title="Remove file"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -719,7 +722,7 @@ export function AiOcrScannerModal({
                 <button
                   type="button"
                   onClick={onClose}
-                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -747,9 +750,9 @@ export function AiOcrScannerModal({
             /* Step 2: Side-by-Side Document Preview + Master Recognition Verification */
             <div className="space-y-4">
               {/* Record Switcher */}
-              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 border border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-semibold text-slate-800">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                     OCR Preview Queue ({records.length}):
                   </span>
                   {records.map((rec, idx) => (
@@ -764,10 +767,10 @@ export function AiOcrScannerModal({
                         idx === activeIdx
                           ? 'bg-indigo-600 text-white border-indigo-600'
                           : appliedSet.has(idx)
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
                           : rec.needsConfirmation
-                          ? 'bg-amber-50 text-amber-800 border-amber-300'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
                       }`}
                     >
                       <span>#{idx + 1}</span>
@@ -782,7 +785,7 @@ export function AiOcrScannerModal({
                 <button
                   type="button"
                   onClick={resetAll}
-                  className="text-xs font-medium text-indigo-700 hover:underline cursor-pointer"
+                  className="text-xs font-medium text-indigo-700 dark:text-indigo-400 hover:underline cursor-pointer"
                 >
                   Scan Different Files
                 </button>
@@ -792,20 +795,20 @@ export function AiOcrScannerModal({
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
                   {/* Left: Uploaded Document Preview + Master Recognition Summary */}
                   <div className="lg:col-span-5 space-y-3 lg:sticky lg:top-0">
-                    <div className="rounded-lg border border-slate-200 overflow-hidden bg-slate-50">
-                      <div className="px-3 py-2 border-b border-slate-200 bg-white flex items-center justify-between text-xs gap-2">
-                        <span className="font-semibold text-slate-800 truncate flex items-center gap-1.5">
-                          <FileImage className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden bg-slate-50 dark:bg-slate-950/60">
+                      <div className="px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between text-xs gap-2">
+                        <span className="font-semibold text-slate-800 dark:text-slate-200 truncate flex items-center gap-1.5">
+                          <FileImage className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                           <span className="truncate">{activeRecord.sourceFileName}</span>
                         </span>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[11px] text-slate-500">
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             {activeIdx + 1}/{records.length}
                           </span>
                           <button
                             type="button"
                             onClick={() => setPreviewExpanded((v) => !v)}
-                            className="p-1 text-slate-500 hover:text-slate-900 rounded border border-slate-200 cursor-pointer"
+                            className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded border border-slate-200 dark:border-slate-700 cursor-pointer"
                             title={previewExpanded ? 'Compact preview' : 'Enlarge document'}
                           >
                             {previewExpanded ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
@@ -813,7 +816,7 @@ export function AiOcrScannerModal({
                         </div>
                       </div>
                       <div
-                        className={`${previewExpanded ? 'h-[28rem]' : 'h-64'} bg-slate-100 flex items-center justify-center overflow-auto transition-all`}
+                        className={`${previewExpanded ? 'h-[28rem]' : 'h-64'} bg-slate-100 dark:bg-slate-950 flex items-center justify-center overflow-auto transition-all`}
                       >
                         {activeFile?.mimeType.startsWith('image/') ? (
                           <img
@@ -828,24 +831,24 @@ export function AiOcrScannerModal({
                             className="w-full h-full bg-white"
                           />
                         ) : (
-                          <div className="text-center p-4 text-slate-600">
-                            <FileText className="w-10 h-10 mx-auto text-rose-600 mb-2" />
+                          <div className="text-center p-4 text-slate-600 dark:text-slate-400">
+                            <FileText className="w-10 h-10 mx-auto text-rose-600 dark:text-rose-400 mb-2" />
                             <div className="text-xs font-semibold">{activeRecord.sourceFileName}</div>
                           </div>
                         )}
                       </div>
-                      <div className="px-3 py-2 bg-white border-t border-slate-200 text-xs text-slate-600">
+                      <div className="px-3 py-2 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
                         {activeRecord.summary}
                       </div>
                     </div>
 
                     {/* Master Matching Breakdown */}
-                    <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
-                      <div className="text-xs font-bold text-slate-800">
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                      <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
                         Master Recognition Status (Preview Only — Not Saved Yet)
                       </div>
                       {Object.keys(activeRecord.matchedMasters || {}).length === 0 ? (
-                        <div className="text-[11px] text-slate-500">
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
                           Extracted values are shown directly on the right. Select any Master record manually if needed.
                         </div>
                       ) : (
@@ -857,28 +860,28 @@ export function AiOcrScannerModal({
                                 key={k}
                                 className={`flex items-start justify-between gap-2 text-[11px] px-2.5 py-1.5 rounded border ${
                                   isGood
-                                    ? 'bg-emerald-50/70 border-emerald-200'
-                                    : 'bg-amber-50/70 border-amber-300'
+                                    ? 'bg-emerald-50/70 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/70'
+                                    : 'bg-amber-50/70 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800/70'
                                 }`}
                               >
                                 <div className="min-w-0">
-                                  <span className="capitalize font-semibold text-slate-700">{k}: </span>
+                                  <span className="capitalize font-semibold text-slate-700 dark:text-slate-300">{k}: </span>
                                   {isGood ? (
-                                    <span className="font-semibold text-emerald-900">{m.label}</span>
+                                    <span className="font-semibold text-emerald-900 dark:text-emerald-300">{m.label}</span>
                                   ) : (
-                                    <span className="font-semibold text-amber-900">
+                                    <span className="font-semibold text-amber-900 dark:text-amber-300">
                                       Verify &ldquo;{m.rawExtracted}&rdquo;
                                     </span>
                                   )}
                                   {m.rawExtracted && m.rawExtracted !== m.label && isGood && (
-                                    <div className="text-[10px] text-slate-500 truncate">
+                                    <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
                                       Read as &ldquo;{m.rawExtracted}&rdquo;
                                     </div>
                                   )}
                                 </div>
                                 <span
                                   className={`font-mono text-[10px] font-semibold shrink-0 ${
-                                    isGood ? 'text-emerald-700' : 'text-amber-800'
+                                    isGood ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-800 dark:text-amber-400'
                                   }`}
                                 >
                                   {m.matchType === 'history'
@@ -904,13 +907,13 @@ export function AiOcrScannerModal({
                   {/* Right: Editable Extracted Fields + Master Pickers + Candidate Pills */}
                   <div className="lg:col-span-7 space-y-3">
                     {activeRecord.needsConfirmation && (
-                      <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 space-y-1.5">
-                        <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
-                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 space-y-1.5">
+                        <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+                          <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
                           <span>Verification Required — Check Highlighted Fields or Ambiguous Masters</span>
                         </div>
                         {activeRecord.warnings.length > 0 && (
-                          <ul className="list-disc pl-4 text-[11px] text-amber-900 space-y-0.5">
+                          <ul className="list-disc pl-4 text-[11px] text-amber-900 dark:text-amber-300 space-y-0.5">
                             {activeRecord.warnings.map((w, i) => (
                               <li key={i}>{w}</li>
                             ))}
@@ -951,30 +954,30 @@ export function AiOcrScannerModal({
                             key={sp.key}
                             className={`p-2.5 rounded-lg border ${
                               isFlagged
-                                ? 'bg-amber-50/70 border-amber-300'
+                                ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800/70'
                                 : masterMatched
-                                ? 'bg-emerald-50/35 border-emerald-200'
-                                : 'bg-white border-slate-200'
+                                ? 'bg-emerald-50/35 dark:bg-emerald-950/25 border-emerald-200 dark:border-emerald-800/60'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1 mb-1">
-                              <label className="text-[11px] font-semibold text-slate-700">
+                              <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                                 {sp.label}
                               </label>
                               {masterMatched ? (
-                                <span className="text-[10px] font-semibold text-emerald-700">
+                                <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
                                   Auto-Matched Master
                                 </span>
                               ) : masterUncertain ? (
-                                <span className="text-[10px] font-semibold text-amber-800">
+                                <span className="text-[10px] font-semibold text-amber-800 dark:text-amber-400">
                                   Select Master
                                 </span>
                               ) : isFlagged ? (
-                                <span className="text-[10px] font-semibold text-amber-800">
+                                <span className="text-[10px] font-semibold text-amber-800 dark:text-amber-400">
                                   Verify / Enter
                                 </span>
                               ) : val ? (
-                                <span className="text-[10px] text-slate-500 font-medium">
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
                                   Extracted
                                 </span>
                               ) : null}
@@ -995,7 +998,7 @@ export function AiOcrScannerModal({
                                   }
                                 />
                                 {val && (!masterVal || (masterMatch && masterMatch.label !== val)) && (
-                                  <div className="text-[10px] text-slate-500 font-mono truncate">
+                                  <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate">
                                     OCR text: &ldquo;{val}&rdquo;
                                   </div>
                                 )}
@@ -1008,7 +1011,7 @@ export function AiOcrScannerModal({
                                           key={`${cand.value}-${cIdx}`}
                                           type="button"
                                           onClick={() => handleSelectMasterInPreview(sp, cand.value)}
-                                          className="px-2 py-0.5 text-[10px] font-medium rounded border border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 cursor-pointer truncate max-w-full"
+                                          className="px-2 py-0.5 text-[10px] font-medium rounded border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-950/80 cursor-pointer truncate max-w-full"
                                           title={`Click to map to ${cand.label}`}
                                         >
                                           Use: {cand.label} ({Math.round(cand.score * 100)}%)
@@ -1024,8 +1027,8 @@ export function AiOcrScannerModal({
                                 value={val}
                                 onChange={(e) => updateField(sp.key, e.target.value)}
                                 placeholder={isFlagged ? 'Enter manually...' : ''}
-                                className={`w-full px-2.5 py-1.5 text-xs rounded border bg-white focus:outline-none focus:ring-2 focus:ring-indigo-600 ${
-                                  isFlagged ? 'border-amber-400' : 'border-slate-300'
+                                className={`w-full px-2.5 py-1.5 text-xs rounded border bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-600 ${
+                                  isFlagged ? 'border-amber-400 dark:border-amber-600' : 'border-slate-300 dark:border-slate-700'
                                 }`}
                               />
                             )}
@@ -1036,13 +1039,13 @@ export function AiOcrScannerModal({
 
                     {/* Purchase Bill Multi-Line Items Preview/Edit */}
                     {module === 'purchase_bill' && Array.isArray(activeRecord.fields.items) && (
-                      <div className="rounded-lg border border-slate-200 overflow-hidden">
-                        <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-800">
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
+                        <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200">
                           Extracted Line Items ({activeRecord.fields.items.length})
                         </div>
                         <div className="overflow-x-auto">
                           <table className="w-full text-xs text-left">
-                            <thead className="bg-slate-50/60 border-b border-slate-200 text-[11px] text-slate-600">
+                            <thead className="bg-slate-50/60 dark:bg-slate-950/40 border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
                               <tr>
                                 <th className="py-1.5 px-2">Item</th>
                                 <th className="py-1.5 px-2 w-20">HSN</th>
@@ -1051,7 +1054,7 @@ export function AiOcrScannerModal({
                                 <th className="py-1.5 px-2 w-16 text-right">GST %</th>
                               </tr>
                             </thead>
-                            <tbody className="divide-y divide-slate-100">
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800 [&_input]:bg-white [&_input]:dark:bg-slate-950 [&_input]:text-slate-900 [&_input]:dark:text-slate-100 [&_input]:border-slate-300 [&_input]:dark:border-slate-700">
                               {activeRecord.fields.items.map((it: any, idx: number) => (
                                 <tr key={idx}>
                                   <td className="p-1">
@@ -1115,7 +1118,7 @@ export function AiOcrScannerModal({
 
                     {/* Explicit confirmation checkbox when warnings or uncertain items exist */}
                     {activeRecord.needsConfirmation && (
-                      <label className="flex items-center gap-2 p-2.5 rounded-lg border border-amber-300 bg-amber-50/50 text-xs font-medium text-amber-950 cursor-pointer">
+                      <label className="flex items-center gap-2 p-2.5 rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/30 text-xs font-medium text-amber-950 dark:text-amber-200 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={Boolean(confirmedMap[activeIdx])}
@@ -1138,7 +1141,7 @@ export function AiOcrScannerModal({
 
         {/* Footer actions when reviewing records */}
         {records.length > 0 && activeRecord && (
-          <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+          <div className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-1.5">
               {records.length > 1 && (
                 <>
@@ -1146,7 +1149,7 @@ export function AiOcrScannerModal({
                     type="button"
                     disabled={activeIdx === 0}
                     onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 bg-white text-slate-700 disabled:opacity-40 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
                     <span>Prev</span>
@@ -1155,7 +1158,7 @@ export function AiOcrScannerModal({
                     type="button"
                     disabled={activeIdx >= records.length - 1}
                     onClick={() => setActiveIdx((i) => Math.min(records.length - 1, i + 1))}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 bg-white text-slate-700 disabled:opacity-40 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
                   >
                     <span>Next</span>
                     <ChevronRight className="w-3.5 h-3.5" />
@@ -1168,7 +1171,7 @@ export function AiOcrScannerModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 cursor-pointer"
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
               >
                 Cancel
               </button>

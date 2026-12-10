@@ -19,6 +19,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useFormConfig } from '../context/FormConfigContext';
 import {
+  apiDownloadBlob,
   apiRequest,
   CsvColumnDef,
   exportStructuredCsv,
@@ -41,6 +42,9 @@ import { DynamicPrintDocument } from './DynamicPrintDocument';
 import { ListColumnCustomizer } from './ListColumnCustomizer';
 import { downloadDynamicModulePdf } from '../lib/loading-pdf';
 import { QuickAddMasterKind, QuickAddMasterModal } from './QuickAddMasterModal';
+import { applyBuiltinAutoFillRules } from '../shared/builtin-autofill';
+import { FreightBillsRegisterPanel } from './FreightBillsRegisterPanel';
+import { OwnerStatementsPanel } from './OwnerStatementsPanel';
 
 type AcctQuickAddTarget =
   | { kind: 'customer'; field: 'billCustomerId'; searchText?: string }
@@ -54,6 +58,8 @@ type AcctQuickAddTarget =
     };
 
 type AcctTab =
+  | 'saved_bills'
+  | 'owner_statements'
   | 'invoices'
   | 'purchase'
   | 'vouchers'
@@ -71,6 +77,7 @@ interface AccountRow {
   accountName: string;
   accountGroup: string;
   subType: string;
+  expenseClassification?: 'direct_operating' | 'indirect_overhead' | null;
   openingBalance: number;
   openingSide: string;
   isSystem: boolean;
@@ -231,6 +238,7 @@ interface AccountingWorkspace {
       accountName: string;
       accountGroup: string;
       subType: string;
+      expenseClassification?: 'direct_operating' | 'indirect_overhead' | null;
       closingDebit: number;
       closingCredit: number;
       netSigned: number;
@@ -238,8 +246,17 @@ interface AccountingWorkspace {
     trialBalanceTotals: { debit: number; credit: number };
     profitAndLoss: {
       incomes: Array<{ id: number; code: string; accountName: string; amount: number }>;
-      expenses: Array<{ id: number; code: string; accountName: string; amount: number }>;
+      expenses: Array<{
+        id: number;
+        code: string;
+        accountName: string;
+        amount: number;
+        expenseClassification?: 'direct_operating' | 'indirect_overhead' | null;
+      }>;
       totalIncome: number;
+      directOperatingExpense?: number;
+      indirectOverheadExpense?: number;
+      grossOperatingProfit?: number;
       totalExpense: number;
       netProfit: number;
     };
@@ -274,7 +291,15 @@ function formatDateIN(dateStr: string | null | undefined) {
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
-export function AccountingView() {
+export function AccountingView({
+  targetVoucherId,
+  targetVoucherNumber,
+  onTargetHandled,
+}: {
+  targetVoucherId?: number;
+  targetVoucherNumber?: string;
+  onTargetHandled?: () => void;
+} = {}) {
   const { erp, hasPermission } = useAuth();
   const { getModuleConfig, getListColumns } = useFormConfig();
   const billingTemplate = getModuleConfig('billing');
@@ -340,11 +365,15 @@ export function AccountingView() {
   const [editingAccountId, setEditingAccountId] = useState<number | null>(null);
   const [editingAccountIsSystem, setEditingAccountIsSystem] = useState(false);
   const [acctCustomFields, setAcctCustomFields] = useState<Record<string, unknown>>({});
+  const [pbCondBlockErrors, setPbCondBlockErrors] = useState<string[]>([]);
+  const [voucherCondBlockErrors, setVoucherCondBlockErrors] = useState<string[]>([]);
+  const [acctCondBlockErrors, setAcctCondBlockErrors] = useState<string[]>([]);
   const [newAcct, setNewAcct] = useState({
     code: '',
     accountName: '',
     accountGroup: 'Expense',
     subType: 'DirectExpense',
+    expenseClassification: 'direct_operating' as 'direct_operating' | 'indirect_overhead',
     openingBalance: '0',
     openingSide: 'Dr',
   });
@@ -408,6 +437,23 @@ export function AccountingView() {
     window.addEventListener('company_branding_updated', onBrandingChange);
     return () => window.removeEventListener('company_branding_updated', onBrandingChange);
   }, [erp?.activeCompany.id]);
+
+  useEffect(() => {
+    if ((!targetVoucherId && !targetVoucherNumber) || !ws?.vouchers) return;
+    const matched = ws.vouchers.find(
+      (v) =>
+        (targetVoucherId && v.id === targetVoucherId) ||
+        (targetVoucherNumber && v.voucherNumber.toUpperCase() === targetVoucherNumber.toUpperCase())
+    );
+    setTab('daybook');
+    if (targetVoucherNumber) {
+      setDaybookSearch(targetVoucherNumber);
+    }
+    if (matched) {
+      setSelectedVoucher(matched);
+    }
+    onTargetHandled?.();
+  }, [targetVoucherId, targetVoucherNumber, ws?.vouchers, onTargetHandled]);
 
   const openInvoiceForCustomer = (cust: any, custLrs: any[]) => {
     if (!erp) return;
@@ -676,6 +722,41 @@ export function AccountingView() {
     if (compState && supState) {
       setPbGstMode(compState === supState ? 'CGST_SGST' : 'IGST');
     }
+    const activeCfg =
+      editingPbId && !purchaseTemplate.syncEditWithEntry
+        ? purchaseTemplate.editConfig
+        : purchaseTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField: 'supplierId',
+      sourceRecord: sup ? (sup as unknown as Record<string, unknown>) : null,
+      currentFormValues: { remarks: pbRemarks, vendorBillNo: pbVendorBillNo },
+      currentCustomFields: pbCustomFields,
+    });
+    if (formPatch.remarks) setPbRemarks(formPatch.remarks);
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setPbCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
+  };
+
+  const handleSelectPurchaseVehicle = (vehicleIdStr: string) => {
+    setPbVehicleId(vehicleIdStr);
+    const veh = vehicles.find((v) => String(v.id) === vehicleIdStr);
+    const activeCfg =
+      editingPbId && !purchaseTemplate.syncEditWithEntry
+        ? purchaseTemplate.editConfig
+        : purchaseTemplate.entryConfig;
+    const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+      rules: activeCfg.autoFillRules,
+      triggerField: 'vehicleId',
+      sourceRecord: veh ? (veh as unknown as Record<string, unknown>) : null,
+      currentFormValues: { remarks: pbRemarks },
+      currentCustomFields: pbCustomFields,
+    });
+    if (formPatch.remarks) setPbRemarks(formPatch.remarks);
+    if (Object.keys(customFieldsPatch).length > 0) {
+      setPbCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+    }
   };
 
   const handleQuickAddCreated = (created: any) => {
@@ -858,6 +939,7 @@ export function AccountingView() {
     setPbVendorBillNo('');
     setPbRemarks('');
     setPbCustomFields({});
+    setPbCondBlockErrors([]);
     setPbAttachDocId(null);
     setPbAttachFileName('');
     setPbOtherCharges('0');
@@ -935,6 +1017,10 @@ export function AccountingView() {
   const handleSavePurchaseBill = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    if (pbCondBlockErrors.length > 0) {
+      setFeedback({ type: 'err', msg: pbCondBlockErrors[0] });
+      return;
+    }
     if (!pbSupplierId || pbItems.length === 0) {
       setFeedback({ type: 'err', msg: 'Select a supplier and enter at least one purchase line item.' });
       return;
@@ -1032,6 +1118,10 @@ export function AccountingView() {
   const handlePostVoucher = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    if (voucherCondBlockErrors.length > 0) {
+      setFeedback({ type: 'err', msg: voucherCondBlockErrors[0] });
+      return;
+    }
     const amt = Number(vAmount) || 0;
     if (!drAccountId || !crAccountId || drAccountId === crAccountId || amt <= 0) {
       setFeedback({ type: 'err', msg: 'Select distinct Debit & Credit accounts and enter a positive amount.' });
@@ -1125,21 +1215,53 @@ export function AccountingView() {
   const openEditAccountModal = (acc: AccountRow) => {
     setEditingAccountId(acc.id);
     setEditingAccountIsSystem(acc.isSystem);
+    setAcctCondBlockErrors([]);
     setAcctCustomFields(acc.customFields || {});
     setNewAcct({
       code: acc.code,
       accountName: acc.accountName,
       accountGroup: acc.accountGroup,
       subType: acc.subType,
+      expenseClassification:
+        acc.expenseClassification === 'indirect_overhead' ||
+        (acc.expenseClassification == null && acc.subType === 'IndirectExpense')
+          ? 'indirect_overhead'
+          : 'direct_operating',
       openingBalance: String(acc.openingBalance),
       openingSide: acc.openingSide,
     });
     setShowNewAccountModal(true);
   };
 
+  const handleChangeExpenseClassification = async (
+    accountId: number,
+    expenseClassification: 'direct_operating' | 'indirect_overhead'
+  ) => {
+    try {
+      setFeedback(null);
+      await apiRequest(`/api/accounting/accounts/${accountId}/classification`, {
+        method: 'PATCH',
+        body: { expenseClassification },
+      });
+      setFeedback({
+        type: 'ok',
+        msg: `Expense head updated to ${
+          expenseClassification === 'direct_operating' ? 'Direct Operating' : 'Indirect Overhead'
+        }.`,
+      });
+      await loadWorkspace();
+    } catch (err: any) {
+      setFeedback({ type: 'err', msg: err?.message || 'Unable to update expense classification.' });
+    }
+  };
+
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    if (acctCondBlockErrors.length > 0) {
+      setFeedback({ type: 'err', msg: acctCondBlockErrors[0] });
+      return;
+    }
     try {
       setSaving(true);
       await apiRequest(
@@ -1148,6 +1270,8 @@ export function AccountingView() {
           method: editingAccountId ? 'PUT' : 'POST',
           body: {
             ...newAcct,
+            expenseClassification:
+              newAcct.accountGroup === 'Expense' ? newAcct.expenseClassification : null,
             openingBalance: Number(newAcct.openingBalance) || 0,
             customFields: acctCustomFields,
           },
@@ -1162,6 +1286,7 @@ export function AccountingView() {
         accountName: '',
         accountGroup: 'Expense',
         subType: 'DirectExpense',
+        expenseClassification: 'direct_operating',
         openingBalance: '0',
         openingSide: 'Dr',
       });
@@ -1177,39 +1302,22 @@ export function AccountingView() {
     }
   };
 
-  const handleExportTallyXml = () => {
-    if (!ws || !erp) return;
-    const esc = (s: string) =>
-      String(s || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-    const acctById = new Map(accounts.map((a) => [a.id, a]));
-    const voucherXml = vouchers
-      .slice(0, 200)
-      .map((v) => {
-        const lines = voucherLines.filter((vl) => vl.voucherId === v.id);
-        const entriesXml = lines
-          .map((l) => {
-            const acc = acctById.get(l.accountId);
-            const isDeemedPos = l.debit > 0 ? 'Yes' : 'No';
-            const amt = l.debit > 0 ? -l.debit : l.credit;
-            return `<ALLLEDGERENTRIES.LIST><LEDGERNAME>${esc(acc?.accountName || 'Suspense')}</LEDGERNAME><ISDEEMEDPOSITIVE>${isDeemedPos}</ISDEEMEDPOSITIVE><AMOUNT>${amt.toFixed(2)}</AMOUNT></ALLLEDGERENTRIES.LIST>`;
-          })
-          .join('');
-        return `<TALLYMESSAGE><VOUCHER VCHTYPE="${esc(v.voucherType)}" ACTION="Create"><DATE>${v.voucherDate.replace(/-/g, '')}</DATE><VOUCHERNUMBER>${esc(v.voucherNumber)}</VOUCHERNUMBER><NARRATION>${esc(v.narration)}</NARRATION>${entriesXml}</VOUCHER></TALLYMESSAGE>`;
-      })
-      .join('\n');
-
-    const xml = `<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER><BODY><IMPORTDATA><REQUESTDESC><REPORTNAME>Vouchers</REPORTNAME></REQUESTDESC><REQUESTDATA>\n${voucherXml}\n</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>`;
-    const blob = new Blob([xml], { type: 'application/xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `tally_vouchers_${erp.activeCompany.code}_${todayIso()}.xml`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setFeedback({ type: 'ok', msg: `Exported ${Math.min(200, vouchers.length)} vouchers to TallyPrime XML.` });
+  const handleExportTallyXml = async () => {
+    if (!erp) return;
+    try {
+      const filename = await apiDownloadBlob('/api/accounting/tally-export', {
+        fallbackFilename: `tally_vouchers_${erp.activeCompany.code}_${todayIso()}.xml`,
+      });
+      setFeedback({
+        type: 'ok',
+        msg: `Exported complete TallyPrime XML (${filename}) with all posted vouchers (no 200-voucher cap).`,
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: 'err',
+        msg: err?.message || 'Failed to export TallyPrime XML.',
+      });
+    }
   };
 
   const filteredPurchaseBills = purchaseBills.filter((pb) => {
@@ -1517,7 +1625,7 @@ export function AccountingView() {
 
   if (loading && !ws) {
     return (
-      <div className="py-12 text-center text-xs text-slate-500">
+      <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
         Loading double-entry accounting workspace...
       </div>
     );
@@ -1532,10 +1640,10 @@ export function AccountingView() {
       {/* Header & Global Accounting Actions */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-slate-900">
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">
             Accounting, Purchases &amp; Financial Statements
           </h1>
-          <p className="text-xs text-slate-500 mt-1">
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             Double-entry general ledger, vendor purchase bills with GST Input ITC &amp; TDS, bill settlement vouchers, BRS, and TallyPrime XML export
           </p>
         </div>
@@ -1552,31 +1660,34 @@ export function AccountingView() {
                   accountName: '',
                   accountGroup: 'Expense',
                   subType: 'DirectExpense',
+                  expenseClassification: 'direct_operating',
                   openingBalance: '0',
                   openingSide: 'Dr',
                 });
                 setShowNewAccountModal(true);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5 text-blue-700" />
+              <Plus className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
               <span>Add Ledger</span>
             </button>
           )}
           <button
             type="button"
             onClick={handleExportTallyXml}
-            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Download className="w-3.5 h-3.5 text-blue-700" />
+            <Download className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
             <span>Export to Tally XML</span>
           </button>
         </div>
       </div>
 
       {/* Sub-navigation Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-800 rounded-lg">
         {[
+          { id: 'saved_bills', label: 'Bills & Freight Invoices Register' },
+          { id: 'owner_statements', label: 'Owner Statements Register' },
           { id: 'invoices', label: 'Freight Tax Invoices' },
           { id: 'purchase', label: `Purchase Bills (${purchaseBills.length})` },
           { id: 'vouchers', label: 'Payment / Receipt / JV / Contra' },
@@ -1593,7 +1704,9 @@ export function AccountingView() {
             type="button"
             onClick={() => setTab(t.id as AcctTab)}
             className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
-              tab === t.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              tab === t.id
+                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
             {t.label}
@@ -1605,8 +1718,8 @@ export function AccountingView() {
         <div
           className={`p-3 rounded-lg border text-xs font-medium flex items-center justify-between ${
             feedback.type === 'ok'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-red-50 border-red-200 text-red-700'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
+              : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300'
           }`}
         >
           <span>{feedback.msg}</span>
@@ -1614,6 +1727,29 @@ export function AccountingView() {
             <X className="w-4 h-4" />
           </button>
         </div>
+      )}
+
+      {/* ================= SAVED FREIGHT BILLS REGISTER ================= */}
+      {tab === 'saved_bills' && (
+        <FreightBillsRegisterPanel
+          companyId={erp?.activeCompany.id}
+          company={erp?.activeCompany || null}
+          customers={customers}
+          vehicles={vehicles}
+          lrs={lrs}
+          canWrite={canWrite}
+          onBillsChanged={loadWorkspace}
+        />
+      )}
+
+      {/* ================= OWNER STATEMENTS REGISTER ================= */}
+      {tab === 'owner_statements' && (
+        <OwnerStatementsPanel
+          companyId={erp?.activeCompany.id}
+          company={erp?.activeCompany || null}
+          vehicles={vehicles}
+          canWrite={canWrite}
+        />
       )}
 
       {/* ================= TAB 0: FREIGHT TAX INVOICES & BILLING ================= */}
@@ -1653,13 +1789,13 @@ export function AccountingView() {
           </div>
 
           {/* Generate Bill from Single LR (Auto-selects Consignor as Billing Customer) */}
-          <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 shadow-xs">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-3 shadow-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="font-display text-sm font-bold text-slate-900">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
                   Generate Tax Invoice from LR
                 </h3>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
                   Selecting an LR automatically fetches its Consignor and selects the matching Billing Customer (manual override allowed).
                 </p>
               </div>
@@ -1668,8 +1804,23 @@ export function AccountingView() {
             <div className="space-y-3">
               <DynamicFieldsGrid
                 config={billingTemplate.entryConfig}
+                moduleKey="billing"
                 customFields={billCustomFields}
+                standardValues={{ selectedBillLrId, billCustomerId }}
                 onCustomFieldChange={(key, val) => setBillCustomFields((prev) => ({ ...prev, [key]: val }))}
+                onStandardFieldChange={(key, val) => {
+                  if (key === 'selectedBillLrId') setSelectedBillLrId(String(val ?? ''));
+                  if (key === 'billCustomerId') setBillCustomerId(String(val ?? ''));
+                }}
+                onBatchValuesChange={({ standardPatch, customPatch }) => {
+                  if (standardPatch) {
+                    if (standardPatch.selectedBillLrId !== undefined) setSelectedBillLrId(standardPatch.selectedBillLrId);
+                    if (standardPatch.billCustomerId !== undefined) setBillCustomerId(standardPatch.billCustomerId);
+                  }
+                  if (customPatch && Object.keys(customPatch).length > 0) {
+                    setBillCustomFields((prev) => ({ ...prev, ...customPatch }));
+                  }
+                }}
                 renderField={({ field }) => {
                   switch (field.key) {
                     case 'selectedBillLrId':
@@ -1722,7 +1873,7 @@ export function AccountingView() {
                       openInvoiceForCustomer(chosenCust, [chosenLr]);
                     }
                   }}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-45 text-white text-xs font-semibold rounded-md cursor-pointer transition-colors whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] disabled:opacity-45 text-white text-xs font-semibold rounded-md cursor-pointer transition-colors whitespace-nowrap shrink-0"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Generate Bill</span>
@@ -1731,20 +1882,20 @@ export function AccountingView() {
             </div>
 
             {billAutoNote && (
-              <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-2">
+              <div className="text-xs text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-md px-3 py-2">
                 {billAutoNote}
               </div>
             )}
           </div>
 
           {/* Customer Freight Invoicing Register */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs">
-            <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden shadow-xs">
+            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/60">
               <div>
-                <h3 className="font-display text-sm font-bold text-slate-900">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
                   Customer Billing &amp; Freight Invoices
                 </h3>
-                <p className="text-xs text-slate-500">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
                   Generate official GST Tax Invoices from LR records. Automatically reads Transporter Name, Address, Phone, and GSTIN.
                 </p>
               </div>
@@ -1754,13 +1905,13 @@ export function AccountingView() {
                   placeholder="Filter customer or GSTIN..."
                   value={invoiceCustomerFilter}
                   onChange={(e) => setInvoiceCustomerFilter(e.target.value)}
-                  className="px-3 py-1.5 text-xs rounded-md border border-slate-300 bg-white"
+                  className="px-3 py-1.5 text-xs rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500"
                 />
                 <ListColumnCustomizer moduleKey="billing" />
                 <button
                   type="button"
                   onClick={handleExportBillingCsv}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>CSV</span>
@@ -1770,7 +1921,7 @@ export function AccountingView() {
 
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 font-semibold">
                   <tr>
                     {visibleBillingCols.map((col, idx) => (
                       <th
@@ -1785,10 +1936,10 @@ export function AccountingView() {
                     <th className="py-2.5 px-4 text-right">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                   {customers.length === 0 ? (
                     <tr>
-                      <td colSpan={visibleBillingCols.length + 1} className="py-8 text-center text-slate-500">
+                      <td colSpan={visibleBillingCols.length + 1} className="py-8 text-center text-slate-500 dark:text-slate-400">
                         No customer accounts found. Add customers under Master Management.
                       </td>
                     </tr>
@@ -1800,52 +1951,52 @@ export function AccountingView() {
                       const totalVal = freightSum + gstSum;
 
                       return (
-                        <tr key={c.id} className="hover:bg-slate-50/80 transition-colors">
+                        <tr key={c.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50 transition-colors">
                           {visibleBillingCols.map((col, idx) => {
                             const pad = idx === 0 ? 'px-4' : 'px-3';
                             switch (col.key) {
                               case 'customerName':
                                 return (
                                   <td key={col.key} className={`py-3 ${pad}`}>
-                                    <div className="font-semibold text-slate-900">{c.customerName}</div>
-                                    <div className="text-[11px] text-slate-500 truncate max-w-xs">
+                                    <div className="font-semibold text-slate-900 dark:text-slate-100">{c.customerName}</div>
+                                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-xs">
                                       {c.billingAddress || c.address || 'Address on file'}
                                     </div>
                                   </td>
                                 );
                               case 'gstin':
                                 return (
-                                  <td key={col.key} className={`py-3 ${pad} font-mono text-slate-700`}>
+                                  <td key={col.key} className={`py-3 ${pad} font-mono text-slate-700 dark:text-slate-300`}>
                                     {c.gstin || 'Unregistered'}
                                   </td>
                                 );
                               case 'tripCount':
                                 return (
-                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono font-medium`}>
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono font-medium text-slate-800 dark:text-slate-200`}>
                                     {custLrs.length} LRs
                                   </td>
                                 );
                               case 'taxableFreight':
                                 return (
-                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono text-slate-800`}>
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono text-slate-800 dark:text-slate-200`}>
                                     {formatINRDecimals(freightSum)}
                                   </td>
                                 );
                               case 'gstAmount':
                                 return (
-                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono text-slate-600`}>
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono text-slate-600 dark:text-slate-400`}>
                                     {formatINRDecimals(gstSum)}
                                   </td>
                                 );
                               case 'totalValue':
                                 return (
-                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono font-bold text-blue-900`}>
+                                  <td key={col.key} className={`py-3 ${pad} text-right font-mono font-bold text-blue-900 dark:text-blue-400`}>
                                     {formatINRDecimals(totalVal)}
                                   </td>
                                 );
                               case 'contact':
                                 return (
-                                  <td key={col.key} className={`py-3 ${pad} font-mono text-slate-600`}>
+                                  <td key={col.key} className={`py-3 ${pad} font-mono text-slate-600 dark:text-slate-400`}>
                                     {c.mobile || '-'}
                                   </td>
                                 );
@@ -1853,7 +2004,7 @@ export function AccountingView() {
                                 return (
                                   <td
                                     key={col.key}
-                                    className={`py-3 ${pad} text-slate-700 ${
+                                    className={`py-3 ${pad} text-slate-700 dark:text-slate-300 ${
                                       col.align === 'right'
                                         ? 'text-right font-mono tabular-nums'
                                         : col.align === 'center'
@@ -1861,7 +2012,11 @@ export function AccountingView() {
                                         : ''
                                     }`}
                                   >
-                                    {formatCustomFieldCellValue(c.customFields?.[col.key])}
+                                    {formatCustomFieldCellValue(
+                                      c.customFields?.[col.key],
+                                      undefined,
+                                      c.customFields?.[`${col.key}__label`]
+                                    )}
                                   </td>
                                 );
                             }
@@ -1892,7 +2047,7 @@ export function AccountingView() {
                                       ]
                                 )
                               }
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-md cursor-pointer transition-colors shadow-xs"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white font-semibold rounded-md cursor-pointer transition-colors shadow-xs whitespace-nowrap shrink-0"
                             >
                               <Printer className="w-3.5 h-3.5" />
                               <span>Print Tax Invoice</span>
@@ -1913,11 +2068,11 @@ export function AccountingView() {
       {tab === 'purchase' && (
         <div className="space-y-5">
           {canWrite && (
-            <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/60">
                 <div className="flex items-center gap-2">
-                  <ReceiptIndianRupee className="w-4 h-4 text-blue-700" />
-                  <h2 className="font-display text-sm font-semibold text-slate-900">
+                  <ReceiptIndianRupee className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                  <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                     {editingPbId
                       ? 'Edit Vendor Purchase Bill (Recalculates GST ITC & Voucher)'
                       : 'Vendor Purchase Bill Entry (Input GST ITC & AI OCR Scan)'}
@@ -1933,7 +2088,7 @@ export function AccountingView() {
                     <button
                       type="button"
                       onClick={resetPurchaseBillForm}
-                      className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                      className="text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
                     >
                       Cancel Edit
                     </button>
@@ -1941,7 +2096,7 @@ export function AccountingView() {
                   <button
                     type="button"
                     onClick={() => setShowPurchaseForm((v) => !v)}
-                    className="text-xs font-semibold text-blue-700 hover:underline cursor-pointer"
+                    className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
                   >
                     {showPurchaseForm ? 'Collapse' : '+ New Purchase Bill'}
                   </button>
@@ -1949,13 +2104,49 @@ export function AccountingView() {
               </div>
 
               {showPurchaseForm && (
-                <form onSubmit={handleSavePurchaseBill} className="p-5 space-y-4 text-xs">
+                <form onSubmit={handleSavePurchaseBill} className="p-5 space-y-4 text-xs [&_input:not([type=checkbox])]:dark:bg-slate-950 [&_input:not([type=checkbox])]:dark:border-slate-700 [&_input:not([type=checkbox])]:dark:text-slate-100 [&_select]:dark:bg-slate-950 [&_select]:dark:border-slate-700 [&_select]:dark:text-slate-100">
                   <DynamicFieldsGrid
                     config={editingPbId ? purchaseTemplate.editConfig : purchaseTemplate.entryConfig}
+                    moduleKey="purchase_bill"
                     customFields={pbCustomFields}
+                    standardValues={{
+                      supplierId: pbSupplierId,
+                      vendorBillNo: pbVendorBillNo,
+                      expenseAccountId: pbExpenseAcctId,
+                      billDate: pbBillDate,
+                      dueDate: pbDueDate,
+                      vehicleId: pbVehicleId,
+                      gstMode: pbGstMode,
+                      tdsRate: pbTdsRate,
+                      otherCharges: pbOtherCharges,
+                      remarks: pbRemarks,
+                    }}
                     onCustomFieldChange={(key, val) =>
                       setPbCustomFields((prev) => ({ ...prev, [key]: val }))
                     }
+                    onStandardFieldChange={(key, val) => {
+                      const s = String(val ?? '');
+                      if (key === 'vendorBillNo') setPbVendorBillNo(s);
+                      else if (key === 'billDate') setPbBillDate(s);
+                      else if (key === 'dueDate') setPbDueDate(s);
+                      else if (key === 'tdsRate') setPbTdsRate(s);
+                      else if (key === 'otherCharges') setPbOtherCharges(s);
+                      else if (key === 'remarks') setPbRemarks(s);
+                    }}
+                    onBatchValuesChange={({ standardPatch, customPatch }) => {
+                      if (standardPatch) {
+                        if (standardPatch.vendorBillNo !== undefined) setPbVendorBillNo(standardPatch.vendorBillNo);
+                        if (standardPatch.billDate !== undefined) setPbBillDate(standardPatch.billDate);
+                        if (standardPatch.dueDate !== undefined) setPbDueDate(standardPatch.dueDate);
+                        if (standardPatch.tdsRate !== undefined) setPbTdsRate(standardPatch.tdsRate);
+                        if (standardPatch.otherCharges !== undefined) setPbOtherCharges(standardPatch.otherCharges);
+                        if (standardPatch.remarks !== undefined) setPbRemarks(standardPatch.remarks);
+                      }
+                      if (customPatch && Object.keys(customPatch).length > 0) {
+                        setPbCustomFields((prev) => ({ ...prev, ...customPatch }));
+                      }
+                    }}
+                    onValidationStateChange={({ blockErrors }) => setPbCondBlockErrors(blockErrors)}
                     renderField={({ field }) => {
                       switch (field.key) {
                         case 'supplierId':
@@ -2035,7 +2226,7 @@ export function AccountingView() {
                               compact
                               options={vehicleOptions}
                               value={pbVehicleId}
-                              onChange={setPbVehicleId}
+                              onChange={handleSelectPurchaseVehicle}
                               placeholder={field.placeholder || 'Common / Specific Vehicle'}
                               canQuickAdd={canQuickAddMaster}
                               onQuickAdd={(q) =>
@@ -2090,9 +2281,9 @@ export function AccountingView() {
                   />
 
                   {/* Line Items */}
-                  <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
                     <table className="w-full text-xs text-left tabular-nums">
-                      <thead className="bg-slate-50 border-b border-slate-200">
+                      <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300">
                         <tr>
                           <th className="py-2 px-2.5 font-semibold">Item / Spare / Service Description</th>
                           <th className="py-2 px-2.5 font-semibold w-24">HSN</th>
@@ -2104,7 +2295,7 @@ export function AccountingView() {
                           <th className="py-2 px-2 w-8"></th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                         {pbItems.map((it, idx) => (
                           <tr key={idx}>
                             <td className="p-1.5">
@@ -2213,7 +2404,7 @@ export function AccountingView() {
                         ))}
                       </tbody>
                     </table>
-                    <div className="p-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() =>
@@ -2229,12 +2420,12 @@ export function AccountingView() {
                             },
                           ])
                         }
-                        className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 bg-white rounded font-semibold hover:bg-slate-100 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 rounded font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         <span>Add Item Line</span>
                       </button>
-                      <div className="font-mono text-xs flex flex-wrap gap-4 tabular-nums">
+                      <div className="font-mono text-xs flex flex-wrap gap-4 tabular-nums text-slate-700 dark:text-slate-300">
                         <span>
                           Subtotal: <strong>{formatINRDecimals(pbCalc.subtotal)}</strong>
                         </span>
@@ -2244,7 +2435,7 @@ export function AccountingView() {
                         <span>
                           TDS: <strong>-{formatINRDecimals(pbCalc.tdsAmount)}</strong>
                         </span>
-                        <span className="text-blue-700">
+                        <span className="text-blue-700 dark:text-blue-400">
                           Net Payable: <strong>{formatINRDecimals(pbCalc.netPayable)}</strong>
                         </span>
                       </div>
@@ -2253,8 +2444,8 @@ export function AccountingView() {
 
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
-                      <label className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 rounded-lg cursor-pointer hover:bg-slate-50 font-semibold whitespace-nowrap">
-                        <Camera className="w-3.5 h-3.5 text-blue-700" />
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800 font-semibold whitespace-nowrap">
+                        <Camera className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                         <span>{pbAttachDocId ? `Attached: ${pbAttachFileName}` : 'Upload Bill Photo/PDF'}</span>
                         <input
                           type="file"
@@ -2269,7 +2460,7 @@ export function AccountingView() {
                         <button
                           type="button"
                           onClick={resetPurchaseBillForm}
-                          className="px-4 py-2 border border-slate-300 bg-white text-slate-700 font-semibold rounded-lg hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                          className="px-4 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap cursor-pointer"
                         >
                           Cancel
                         </button>
@@ -2277,7 +2468,7 @@ export function AccountingView() {
                       <button
                         type="submit"
                         disabled={saving}
-                        className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-lg disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                        className="px-5 py-2 bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white font-semibold rounded-lg disabled:opacity-60 whitespace-nowrap cursor-pointer"
                       >
                         {saving
                           ? 'Saving...'
@@ -2293,23 +2484,23 @@ export function AccountingView() {
           )}
 
           {/* Purchase Bills Register */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h3 className="font-display text-sm font-semibold text-slate-900">Purchase Bills Register</h3>
-                <div className="text-[11px] text-slate-500">
+                <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">Purchase Bills Register</h3>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   Click any Purchase Bill row to inspect line items, attached scan, or make payment
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                  <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-2.5 top-2" />
                   <input
                     type="text"
                     value={pbSearch}
                     onChange={(e) => setPbSearch(e.target.value)}
                     placeholder="Search bill / supplier..."
-                    className="pl-8 pr-3 py-1.5 border border-slate-300 rounded-lg w-48"
+                    className="pl-8 pr-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 rounded-lg w-48"
                   />
                 </div>
                 {(['All', 'Pending', 'Partial', 'Paid'] as const).map((st) => (
@@ -2319,8 +2510,8 @@ export function AccountingView() {
                     onClick={() => setPbStatusFilter(st)}
                     className={`px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer ${
                       pbStatusFilter === st
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-700 border-slate-300'
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
                     {st}
@@ -2330,7 +2521,7 @@ export function AccountingView() {
                 <button
                   type="button"
                   onClick={handleExportPurchaseCsv}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>CSV</span>
@@ -2339,7 +2530,7 @@ export function AccountingView() {
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left tabular-nums">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                   <tr>
                     {visiblePurchaseCols.map((col) => (
                       <th
@@ -2354,10 +2545,10 @@ export function AccountingView() {
                     <th className="py-2.5 px-3 font-semibold text-right">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                   {filteredPurchaseBills.length === 0 ? (
                     <tr>
-                      <td colSpan={visiblePurchaseCols.length + 1} className="py-8 text-center text-slate-500">
+                      <td colSpan={visiblePurchaseCols.length + 1} className="py-8 text-center text-slate-500 dark:text-slate-400">
                         No purchase bills recorded yet. Use the form above or AI OCR Scan to book a supplier bill.
                       </td>
                     </tr>
@@ -2371,61 +2562,61 @@ export function AccountingView() {
                         <tr
                           key={pb.id}
                           onClick={() => setSelectedPurchaseBill(pb)}
-                          className="hover:bg-blue-50/30 cursor-pointer"
+                          className="hover:bg-blue-50/30 dark:hover:bg-slate-800/50 cursor-pointer"
                         >
                           {visiblePurchaseCols.map((col) => {
                             switch (col.key) {
                               case 'billNumber':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 font-mono font-semibold text-blue-700">
+                                  <td key={col.key} className="py-2.5 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">
                                     {pb.billNumber}
                                   </td>
                                 );
                               case 'billDate':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 font-mono">
+                                  <td key={col.key} className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-300">
                                     {formatDateIN(pb.billDate)}
                                   </td>
                                 );
                               case 'supplier':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 font-medium text-slate-900">
+                                  <td key={col.key} className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100">
                                     {sup?.supplierName || `Supplier #${pb.supplierId}`}
                                   </td>
                                 );
                               case 'vendorInvVehicle':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 font-mono text-slate-600">
+                                  <td key={col.key} className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-400">
                                     {pb.vendorBillNo} {veh ? `· ${veh.registrationNumber}` : ''}
                                   </td>
                                 );
                               case 'expenseAccount':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 text-slate-600">
+                                  <td key={col.key} className="py-2.5 px-3 text-slate-600 dark:text-slate-400">
                                     {expAcct ? `${expAcct.code} — ${expAcct.accountName}` : '-'}
                                   </td>
                                 );
                               case 'netPayable':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono">
+                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono text-slate-800 dark:text-slate-200">
                                     {formatINRDecimals(pb.netPayable)}
                                   </td>
                                 );
                               case 'paidAmount':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono text-emerald-700">
+                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono text-emerald-700 dark:text-emerald-400">
                                     {formatINRDecimals(pb.paidAmount)}
                                   </td>
                                 );
                               case 'balanceDue':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono font-semibold text-red-700">
+                                  <td key={col.key} className="py-2.5 px-3 text-right font-mono font-semibold text-red-700 dark:text-red-400">
                                     {formatINRDecimals(due)}
                                   </td>
                                 );
                               case 'paymentStatus':
                                 return (
-                                  <td key={col.key} className="py-2.5 px-3 font-semibold text-slate-800">
+                                  <td key={col.key} className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200">
                                     {pb.paymentStatus}
                                   </td>
                                 );
@@ -2433,7 +2624,7 @@ export function AccountingView() {
                                 return (
                                   <td
                                     key={col.key}
-                                    className={`py-2.5 px-3 text-slate-700 ${
+                                    className={`py-2.5 px-3 text-slate-700 dark:text-slate-300 ${
                                       col.align === 'right'
                                         ? 'text-right font-mono tabular-nums'
                                         : col.align === 'center'
@@ -2441,7 +2632,11 @@ export function AccountingView() {
                                         : ''
                                     }`}
                                   >
-                                    {formatCustomFieldCellValue(pb.customFields?.[col.key])}
+                                    {formatCustomFieldCellValue(
+                                      pb.customFields?.[col.key],
+                                      undefined,
+                                      pb.customFields?.[`${col.key}__label`]
+                                    )}
                                   </td>
                                 );
                             }
@@ -2454,7 +2649,7 @@ export function AccountingView() {
                               <button
                                 type="button"
                                 onClick={() => startEditPurchaseBill(pb)}
-                                className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
+                                className="p-1 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
                                 title="Edit purchase bill"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
@@ -2478,10 +2673,10 @@ export function AccountingView() {
           {canWrite && (
             <form
               onSubmit={handlePostVoucher}
-              className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4 [&_input:not([type=checkbox])]:dark:bg-slate-950 [&_input:not([type=checkbox])]:dark:border-slate-700 [&_input:not([type=checkbox])]:dark:text-slate-100 [&_select]:dark:bg-slate-950 [&_select]:dark:border-slate-700 [&_select]:dark:text-slate-100"
             >
               <div className="flex items-center justify-between">
-                <h2 className="font-display text-base font-semibold text-slate-900">
+                <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                   {editingVoucherId
                     ? 'Edit Double-Entry Voucher'
                     : `Double-Entry Voucher Entry ${vType === 'Payment' ? '& Purchase Bill Reference' : ''}`}
@@ -2497,7 +2692,7 @@ export function AccountingView() {
                       setVNarration('');
                       setVoucherCustomFields({});
                     }}
-                    className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                    className="text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
                   >
                     Cancel Edit
                   </button>
@@ -2505,10 +2700,43 @@ export function AccountingView() {
               </div>
               <DynamicFieldsGrid
                 config={editingVoucherId ? voucherTemplate.editConfig : voucherTemplate.entryConfig}
+                moduleKey="voucher_entry"
                 customFields={voucherCustomFields}
+                standardValues={{
+                  voucherType: vType,
+                  voucherDate: vDate,
+                  amount: vAmount,
+                  paymentSupplierId,
+                  drAccountId,
+                  crAccountId,
+                  referenceNo: vRef,
+                  chequeNo: vChequeNo,
+                  narration: vNarration,
+                }}
                 onCustomFieldChange={(key, val) =>
                   setVoucherCustomFields((prev) => ({ ...prev, [key]: val }))
                 }
+                onStandardFieldChange={(key, val) => {
+                  const s = String(val ?? '');
+                  if (key === 'voucherDate') setVDate(s);
+                  else if (key === 'amount') setVAmount(s);
+                  else if (key === 'referenceNo') setVRef(s);
+                  else if (key === 'chequeNo') setVChequeNo(s);
+                  else if (key === 'narration') setVNarration(s);
+                }}
+                onBatchValuesChange={({ standardPatch, customPatch }) => {
+                  if (standardPatch) {
+                    if (standardPatch.voucherDate !== undefined) setVDate(standardPatch.voucherDate);
+                    if (standardPatch.amount !== undefined) setVAmount(standardPatch.amount);
+                    if (standardPatch.referenceNo !== undefined) setVRef(standardPatch.referenceNo);
+                    if (standardPatch.chequeNo !== undefined) setVChequeNo(standardPatch.chequeNo);
+                    if (standardPatch.narration !== undefined) setVNarration(standardPatch.narration);
+                  }
+                  if (customPatch && Object.keys(customPatch).length > 0) {
+                    setVoucherCustomFields((prev) => ({ ...prev, ...customPatch }));
+                  }
+                }}
+                onValidationStateChange={({ blockErrors }) => setVoucherCondBlockErrors(blockErrors)}
                 renderField={({ field }) => {
                   switch (field.key) {
                     case 'voucherType':
@@ -2559,6 +2787,23 @@ export function AccountingView() {
                           onChange={(val) => {
                             setPaymentSupplierId(val);
                             setBillAllocMap({});
+                            const sup = suppliers.find((s) => String(s.id) === val);
+                            const activeVchCfg =
+                              editingVoucherId && !voucherTemplate.syncEditWithEntry
+                                ? voucherTemplate.editConfig
+                                : voucherTemplate.entryConfig;
+                            const { formPatch, customFieldsPatch } = applyBuiltinAutoFillRules({
+                              rules: activeVchCfg.autoFillRules,
+                              triggerField: 'supplierId',
+                              sourceRecord: sup ? (sup as unknown as Record<string, unknown>) : null,
+                              currentFormValues: { narration: vNarration, referenceNo: vRef },
+                              currentCustomFields: voucherCustomFields,
+                            });
+                            if (formPatch.narration) setVNarration(formPatch.narration);
+                            if (formPatch.referenceNo) setVRef(formPatch.referenceNo);
+                            if (Object.keys(customFieldsPatch).length > 0) {
+                              setVoucherCustomFields((prev) => ({ ...prev, ...customFieldsPatch }));
+                            }
                           }}
                           placeholder={field.placeholder || 'Optional: Filter supplier bills'}
                           canQuickAdd={canQuickAddMaster}
@@ -2650,23 +2895,23 @@ export function AccountingView() {
               />
 
               {vType === 'Payment' && (
-                <div className="border border-slate-200 rounded-lg overflow-hidden bg-slate-50/50">
-                  <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between text-xs">
-                    <span className="font-semibold text-slate-900">
+                <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden bg-slate-50/50 dark:bg-slate-950/60">
+                  <div className="px-4 py-2.5 bg-slate-100 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
                       Refer Pending Purchase Bills ({pendingPurchaseBillsForVoucher.length} unpaid)
                     </span>
-                    <span className="text-slate-500">
+                    <span className="text-slate-500 dark:text-slate-400">
                       Check bills to allocate payment &amp; auto-fill Dr Vendor Payable
                     </span>
                   </div>
                   {pendingPurchaseBillsForVoucher.length === 0 ? (
-                    <div className="p-4 text-xs text-slate-500 text-center">
+                    <div className="p-4 text-xs text-slate-500 dark:text-slate-400 text-center">
                       No pending purchase bills for selected filter.
                     </div>
                   ) : (
                     <div className="max-h-56 overflow-y-auto">
-                      <table className="w-full text-xs text-left tabular-nums bg-white">
-                        <thead className="bg-slate-50 border-b border-slate-200 sticky top-0">
+                      <table className="w-full text-xs text-left tabular-nums bg-white dark:bg-slate-900">
+                        <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 sticky top-0">
                           <tr>
                             <th className="py-2 px-3 w-8">Pay</th>
                             <th className="py-2 px-3 font-semibold">Bill No</th>
@@ -2677,7 +2922,7 @@ export function AccountingView() {
                             <th className="py-2 px-3 font-semibold text-right w-32">Pay Amount (₹)</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-100">
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                           {pendingPurchaseBillsForVoucher.slice(0, 60).map((pb) => {
                             const due = Math.max(0, Math.round((pb.netPayable - pb.paidAmount) * 100) / 100);
                             const cfg = billAllocMap[pb.id] || { selected: false, amount: String(due) };
@@ -2685,7 +2930,7 @@ export function AccountingView() {
                               suppliers.find((s) => s.id === pb.supplierId)?.supplierName ||
                               `Supplier #${pb.supplierId}`;
                             return (
-                              <tr key={pb.id} className={cfg.selected ? 'bg-blue-50/60' : 'hover:bg-slate-50'}>
+                              <tr key={pb.id} className={cfg.selected ? 'bg-blue-50/60 dark:bg-blue-950/30' : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'}>
                                 <td className="py-2 px-3">
                                   <input
                                     type="checkbox"
@@ -2703,15 +2948,15 @@ export function AccountingView() {
                                     className="accent-blue-700 cursor-pointer"
                                   />
                                 </td>
-                                <td className="py-2 px-3 font-mono font-semibold text-blue-700">
+                                <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">
                                   {pb.billNumber}
                                 </td>
-                                <td className="py-2 px-3 font-mono">{formatDateIN(pb.billDate)}</td>
-                                <td className="py-2 px-3 truncate max-w-[180px]">{supName}</td>
-                                <td className="py-2 px-3 text-right font-mono">
+                                <td className="py-2 px-3 font-mono text-slate-700 dark:text-slate-300">{formatDateIN(pb.billDate)}</td>
+                                <td className="py-2 px-3 truncate max-w-[180px] text-slate-800 dark:text-slate-200">{supName}</td>
+                                <td className="py-2 px-3 text-right font-mono text-slate-700 dark:text-slate-300">
                                   {formatINRDecimals(pb.netPayable)}
                                 </td>
-                                <td className="py-2 px-3 text-right font-mono font-semibold text-red-700">
+                                <td className="py-2 px-3 text-right font-mono font-semibold text-red-700 dark:text-red-400">
                                   {formatINRDecimals(due)}
                                 </td>
                                 <td className="py-2 px-3 text-right">
@@ -2728,7 +2973,7 @@ export function AccountingView() {
                                       };
                                       syncAllocationSummary(next);
                                     }}
-                                    className="w-28 px-2 py-1 text-right font-mono border border-slate-300 rounded disabled:bg-slate-100"
+                                    className="w-28 px-2 py-1 text-right font-mono border border-slate-300 dark:border-slate-700 rounded disabled:bg-slate-100 dark:disabled:bg-slate-800/60"
                                   />
                                 </td>
                               </tr>
@@ -2745,7 +2990,7 @@ export function AccountingView() {
                 <button
                   type="submit"
                   disabled={saving}
-                  className="px-5 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg disabled:opacity-60 cursor-pointer"
+                  className="px-5 py-2 bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white text-xs font-semibold rounded-lg disabled:opacity-60 cursor-pointer"
                 >
                   {saving
                     ? 'Saving...'
@@ -2764,7 +3009,7 @@ export function AccountingView() {
                       setVNarration('');
                       setVoucherCustomFields({});
                     }}
-                    className="px-4 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
+                    className="px-4 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
                     Cancel Edit
                   </button>
@@ -2785,16 +3030,16 @@ export function AccountingView() {
                     setSelectedAccountId(String(a.id));
                     setTab('ledger');
                   }}
-                  className="text-left bg-white border border-slate-200 hover:border-blue-600 rounded-lg p-4 transition-colors cursor-pointer"
+                  className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-600 dark:hover:border-blue-500 rounded-lg p-4 transition-colors cursor-pointer"
                 >
-                  <div className="text-xs text-slate-500">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
                     {a.code} · {a.subType}
                   </div>
-                  <div className="font-display font-semibold text-slate-900 mt-0.5">{a.accountName}</div>
-                  <div className="font-mono font-bold text-lg text-blue-700 mt-2 tabular-nums">
+                  <div className="font-display font-semibold text-slate-900 dark:text-slate-100 mt-0.5">{a.accountName}</div>
+                  <div className="font-mono font-bold text-lg text-blue-700 dark:text-blue-400 mt-2 tabular-nums">
                     {formatINRDecimals(a.netSigned)}
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-1">Click to inspect ledger &rarr;</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">Click to inspect ledger &rarr;</div>
                 </button>
               ))}
           </div>
@@ -2803,31 +3048,31 @@ export function AccountingView() {
 
       {/* ================= TAB 3: DAY BOOK ================= */}
       {tab === 'daybook' && (
-        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-display text-sm font-semibold text-slate-900">
+              <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Accounting Day Book ({filteredDaybook.length} vouchers)
               </h2>
-              <div className="text-[11px] text-slate-500">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Click any voucher row to inspect Debit/Credit lines, Cheque No &amp; Purchase Bill links
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-2.5 top-2" />
                 <input
                   type="text"
                   value={daybookSearch}
                   onChange={(e) => setDaybookSearch(e.target.value)}
                   placeholder="Search voucher / narration..."
-                  className="pl-8 pr-3 py-1.5 border border-slate-300 rounded-lg w-52"
+                  className="pl-8 pr-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 rounded-lg w-52"
                 />
               </div>
               <select
                 value={daybookTypeFilter}
                 onChange={(e) => setDaybookTypeFilter(e.target.value)}
-                className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white"
+                className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               >
                 <option value="All">All Types</option>
                 <option value="Payment">Payment</option>
@@ -2842,7 +3087,7 @@ export function AccountingView() {
               <button
                 type="button"
                 onClick={handleExportDaybookCsv}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>CSV</span>
@@ -2851,7 +3096,7 @@ export function AccountingView() {
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left tabular-nums">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+              <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
                   {visibleDaybookCols.map((col) => (
                     <th
@@ -2866,10 +3111,10 @@ export function AccountingView() {
                   <th className="py-2.5 px-3 font-semibold text-right">Edit</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {filteredDaybook.length === 0 ? (
                   <tr>
-                    <td colSpan={visibleDaybookCols.length + 1} className="py-8 text-center text-slate-500">
+                    <td colSpan={visibleDaybookCols.length + 1} className="py-8 text-center text-slate-500 dark:text-slate-400">
                       No vouchers posted yet. Create a Purchase Bill or Double-Entry Voucher to see entries here.
                     </td>
                   </tr>
@@ -2881,55 +3126,55 @@ export function AccountingView() {
                       <tr
                         key={v.id}
                         onClick={() => setSelectedVoucher(v)}
-                        className="hover:bg-blue-50/30 cursor-pointer"
+                        className="hover:bg-blue-50/30 dark:hover:bg-slate-800/50 cursor-pointer"
                       >
                         {visibleDaybookCols.map((col) => {
                           switch (col.key) {
                             case 'voucherDate':
                               return (
-                                <td key={col.key} className="py-2 px-3 font-mono">
+                                <td key={col.key} className="py-2 px-3 font-mono text-slate-700 dark:text-slate-300">
                                   {formatDateIN(v.voucherDate)}
                                 </td>
                               );
                             case 'voucherNumber':
                               return (
-                                <td key={col.key} className="py-2 px-3 font-mono font-semibold text-blue-700">
+                                <td key={col.key} className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">
                                   {v.voucherNumber}
                                 </td>
                               );
                             case 'voucherType':
                               return (
-                                <td key={col.key} className="py-2 px-3">
+                                <td key={col.key} className="py-2 px-3 text-slate-800 dark:text-slate-200">
                                   {v.voucherType}
                                 </td>
                               );
                             case 'chequeRef':
                               return (
-                                <td key={col.key} className="py-2 px-3 font-mono text-slate-600">
+                                <td key={col.key} className="py-2 px-3 font-mono text-slate-600 dark:text-slate-400">
                                   {v.chequeNo || v.referenceNo || '-'}
                                 </td>
                               );
                             case 'party':
                               return (
-                                <td key={col.key} className="py-2 px-3 text-slate-700">
+                                <td key={col.key} className="py-2 px-3 text-slate-700 dark:text-slate-300">
                                   {sup?.supplierName || cust?.customerName || '-'}
                                 </td>
                               );
                             case 'narration':
                               return (
-                                <td key={col.key} className="py-2 px-3 text-slate-700 max-w-md truncate">
+                                <td key={col.key} className="py-2 px-3 text-slate-700 dark:text-slate-300 max-w-md truncate">
                                   {v.narration}
                                 </td>
                               );
                             case 'totalDebit':
                               return (
-                                <td key={col.key} className="py-2 px-3 text-right font-mono">
+                                <td key={col.key} className="py-2 px-3 text-right font-mono text-slate-800 dark:text-slate-200">
                                   {formatINRDecimals(v.totalDebit)}
                                 </td>
                               );
                             case 'totalCredit':
                               return (
-                                <td key={col.key} className="py-2 px-3 text-right font-mono">
+                                <td key={col.key} className="py-2 px-3 text-right font-mono text-slate-800 dark:text-slate-200">
                                   {formatINRDecimals(v.totalCredit)}
                                 </td>
                               );
@@ -2937,7 +3182,7 @@ export function AccountingView() {
                               return (
                                 <td
                                   key={col.key}
-                                  className={`py-2 px-3 text-slate-700 ${
+                                  className={`py-2 px-3 text-slate-700 dark:text-slate-300 ${
                                     col.align === 'right'
                                       ? 'text-right font-mono tabular-nums'
                                       : col.align === 'center'
@@ -2945,7 +3190,11 @@ export function AccountingView() {
                                       : ''
                                   }`}
                                 >
-                                  {formatCustomFieldCellValue(v.customFields?.[col.key])}
+                                  {formatCustomFieldCellValue(
+                                    v.customFields?.[col.key],
+                                    undefined,
+                                    v.customFields?.[`${col.key}__label`]
+                                  )}
                                 </td>
                               );
                           }
@@ -2958,7 +3207,7 @@ export function AccountingView() {
                             <button
                               type="button"
                               onClick={() => startEditVoucher(v)}
-                              className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
+                              className="p-1 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
                               title="Edit voucher"
                             >
                               <Pencil className="w-3.5 h-3.5" />
@@ -2977,13 +3226,13 @@ export function AccountingView() {
 
       {/* ================= TAB 4: LEDGERS ================= */}
       {tab === 'ledger' && (
-        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="font-display text-sm font-semibold text-slate-900">
+              <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                 General &amp; Party Control Ledger
               </h2>
-              <div className="text-[11px] text-slate-500">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Click any transaction row to inspect full balanced voucher
               </div>
             </div>
@@ -3011,7 +3260,7 @@ export function AccountingView() {
               <button
                 type="button"
                 onClick={handleExportLedgerCsv}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>CSV</span>
@@ -3020,7 +3269,7 @@ export function AccountingView() {
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left tabular-nums">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+              <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="py-2.5 px-3 font-semibold">Date</th>
                   <th className="py-2.5 px-3 font-semibold">Voucher</th>
@@ -3030,9 +3279,9 @@ export function AccountingView() {
                   <th className="py-2.5 px-3 font-semibold text-right">Running Bal</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {accountLedgerRows.acc && (
-                  <tr className="bg-slate-50/60 font-medium">
+                  <tr className="bg-slate-50/60 dark:bg-slate-950/60 font-medium text-slate-800 dark:text-slate-200">
                     <td className="py-2 px-3">-</td>
                     <td className="py-2 px-3 font-mono">OPENING</td>
                     <td className="py-2 px-3">
@@ -3061,10 +3310,10 @@ export function AccountingView() {
                   <tr
                     key={r.id}
                     onClick={() => setSelectedVoucher(r.voucher)}
-                    className="hover:bg-slate-50 cursor-pointer"
+                    className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer text-slate-700 dark:text-slate-300"
                   >
                     <td className="py-2 px-3 font-mono">{formatDateIN(r.date)}</td>
-                    <td className="py-2 px-3 font-mono font-semibold text-blue-700">
+                    <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">
                       {r.voucherNumber}
                     </td>
                     <td className="py-2 px-3">{r.narration}</td>
@@ -3074,7 +3323,7 @@ export function AccountingView() {
                     <td className="py-2 px-3 text-right font-mono">
                       {r.credit ? formatINRDecimals(r.credit) : '-'}
                     </td>
-                    <td className="py-2 px-3 text-right font-mono font-semibold">
+                    <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
                       {formatINRDecimals(r.running)}
                     </td>
                   </tr>
@@ -3087,13 +3336,13 @@ export function AccountingView() {
 
       {/* ================= TAB 5: TRIAL BALANCE ================= */}
       {tab === 'trial' && (
-        <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950/60">
             <div>
-              <h2 className="font-display text-sm font-semibold text-slate-900">
+              <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                 Trial Balance &amp; Chart of Accounts ({statements.trialBalance.length} ledgers)
               </h2>
-              <div className="text-[11px] text-slate-500">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Click any account row to drill down into its Ledger Statement
               </div>
             </div>
@@ -3102,7 +3351,7 @@ export function AccountingView() {
               <button
                 type="button"
                 onClick={handleExportTrialBalanceCsv}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>CSV</span>
@@ -3111,7 +3360,7 @@ export function AccountingView() {
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-left tabular-nums">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+              <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
                   {visibleCoaCols.map((col) => (
                     <th
@@ -3123,10 +3372,11 @@ export function AccountingView() {
                       {col.label}
                     </th>
                   ))}
+                  <th className="py-2.5 px-3 font-semibold">Expense Class</th>
                   <th className="py-2.5 px-3 font-semibold text-right">Edit</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {statements.trialBalance.map((row) => {
                   const fullAcc = accounts.find((a) => a.id === row.id);
                   return (
@@ -3136,43 +3386,43 @@ export function AccountingView() {
                         setSelectedAccountId(String(row.id));
                         setTab('ledger');
                       }}
-                      className="hover:bg-blue-50/30 cursor-pointer"
+                      className="hover:bg-blue-50/30 dark:hover:bg-slate-800/50 cursor-pointer"
                     >
                       {visibleCoaCols.map((col) => {
                         switch (col.key) {
                           case 'code':
                             return (
-                              <td key={col.key} className="py-2 px-3 font-mono">
+                              <td key={col.key} className="py-2 px-3 font-mono text-slate-700 dark:text-slate-300">
                                 {row.code}
                               </td>
                             );
                           case 'accountName':
                             return (
-                              <td key={col.key} className="py-2 px-3 font-medium text-blue-700">
+                              <td key={col.key} className="py-2 px-3 font-medium text-blue-700 dark:text-blue-400">
                                 {row.accountName}
                               </td>
                             );
                           case 'accountGroup':
                             return (
-                              <td key={col.key} className="py-2 px-3 text-slate-500">
+                              <td key={col.key} className="py-2 px-3 text-slate-500 dark:text-slate-400">
                                 {row.accountGroup}
                               </td>
                             );
                           case 'subType':
                             return (
-                              <td key={col.key} className="py-2 px-3 text-slate-500">
+                              <td key={col.key} className="py-2 px-3 text-slate-500 dark:text-slate-400">
                                 {row.subType}
                               </td>
                             );
                           case 'closingDebit':
                             return (
-                              <td key={col.key} className="py-2 px-3 text-right font-mono">
+                              <td key={col.key} className="py-2 px-3 text-right font-mono text-slate-800 dark:text-slate-200">
                                 {row.closingDebit ? formatINRDecimals(row.closingDebit) : '-'}
                               </td>
                             );
                           case 'closingCredit':
                             return (
-                              <td key={col.key} className="py-2 px-3 text-right font-mono">
+                              <td key={col.key} className="py-2 px-3 text-right font-mono text-slate-800 dark:text-slate-200">
                                 {row.closingCredit ? formatINRDecimals(row.closingCredit) : '-'}
                               </td>
                             );
@@ -3180,7 +3430,7 @@ export function AccountingView() {
                             return (
                               <td
                                 key={col.key}
-                                className={`py-2 px-3 text-slate-700 ${
+                                className={`py-2 px-3 text-slate-700 dark:text-slate-300 ${
                                   col.align === 'right'
                                     ? 'text-right font-mono tabular-nums'
                                     : col.align === 'center'
@@ -3188,11 +3438,61 @@ export function AccountingView() {
                                     : ''
                                 }`}
                               >
-                                {formatCustomFieldCellValue(fullAcc?.customFields?.[col.key])}
+                                {formatCustomFieldCellValue(
+                                  fullAcc?.customFields?.[col.key],
+                                  undefined,
+                                  fullAcc?.customFields?.[`${col.key}__label`]
+                                )}
                               </td>
                             );
                         }
                       })}
+                      <td
+                        className="py-2 px-3"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {row.accountGroup === 'Expense' ? (
+                          (() => {
+                            const effectiveClass: 'direct_operating' | 'indirect_overhead' =
+                              (row.expenseClassification ?? fullAcc?.expenseClassification) ===
+                                'indirect_overhead' ||
+                              ((row.expenseClassification ?? fullAcc?.expenseClassification) == null &&
+                                row.subType === 'IndirectExpense')
+                                ? 'indirect_overhead'
+                                : 'direct_operating';
+                            return canWrite ? (
+                              <select
+                                value={effectiveClass}
+                                onChange={(e) =>
+                                  handleChangeExpenseClassification(
+                                    row.id,
+                                    e.target.value as 'direct_operating' | 'indirect_overhead'
+                                  )
+                                }
+                                className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 cursor-pointer"
+                                title="Classify as Direct Operating (Trip/Fleet) or Indirect Overhead (Office/Admin)"
+                              >
+                                <option value="direct_operating">Direct Operating</option>
+                                <option value="indirect_overhead">Indirect Overhead</option>
+                              </select>
+                            ) : (
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  effectiveClass === 'direct_operating'
+                                    ? 'text-blue-700 dark:text-blue-400'
+                                    : 'text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
+                                {effectiveClass === 'direct_operating'
+                                  ? 'Direct Operating'
+                                  : 'Indirect Overhead'}
+                              </span>
+                            );
+                          })()
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-600">—</span>
+                        )}
+                      </td>
                       <td
                         className="py-2 px-3 text-right"
                         onClick={(e) => e.stopPropagation()}
@@ -3201,7 +3501,7 @@ export function AccountingView() {
                           <button
                             type="button"
                             onClick={() => openEditAccountModal(fullAcc)}
-                            className="p-1 text-slate-500 hover:text-blue-700 cursor-pointer"
+                            className="p-1 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer"
                             title="Edit ledger account"
                           >
                             <Pencil className="w-3.5 h-3.5" />
@@ -3212,7 +3512,7 @@ export function AccountingView() {
                   );
                 })}
               </tbody>
-              <tfoot className="bg-slate-50 border-t-2 border-slate-300 font-bold">
+              <tfoot className="bg-slate-50 dark:bg-slate-950 border-t-2 border-slate-300 dark:border-slate-700 font-bold text-slate-900 dark:text-slate-100">
                 <tr>
                   {visibleCoaCols.map((col, idx) => {
                     if (col.key === 'closingDebit') {
@@ -3236,6 +3536,7 @@ export function AccountingView() {
                     );
                   })}
                   <td />
+                  <td />
                 </tr>
               </tfoot>
             </table>
@@ -3244,71 +3545,137 @@ export function AccountingView() {
       )}
 
       {/* ================= TAB 6: PROFIT & LOSS ================= */}
-      {tab === 'pnl' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 tabular-nums">
-          <div className="bg-white border border-slate-200 rounded-lg p-5">
-            <h3 className="font-display text-sm font-semibold text-slate-900 border-b border-slate-200 pb-2 mb-3">
-              Expenses
-            </h3>
-            <div className="space-y-1 text-xs">
-              {statements.profitAndLoss.expenses.map((e) => (
-                <button
-                  key={e.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedAccountId(String(e.id));
-                    setTab('ledger');
-                  }}
-                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 hover:bg-slate-50 text-left cursor-pointer"
-                >
-                  <span className="text-blue-700 font-medium">{e.accountName}</span>
-                  <span className="font-mono font-semibold">{formatINRDecimals(e.amount)}</span>
-                </button>
-              ))}
-              <div className="flex justify-between pt-3 font-bold text-sm">
-                <span>Total Expenses</span>
-                <span className="font-mono">{formatINRDecimals(statements.profitAndLoss.totalExpense)}</span>
-              </div>
-            </div>
-          </div>
+      {tab === 'pnl' && (() => {
+        const directExpenses = statements.profitAndLoss.expenses.filter((e) => {
+          const acc = accounts.find((a) => a.id === e.id);
+          const cls = e.expenseClassification ?? acc?.expenseClassification;
+          if (cls) return cls !== 'indirect_overhead';
+          return acc?.subType !== 'IndirectExpense';
+        });
+        const indirectExpenses = statements.profitAndLoss.expenses.filter((e) => {
+          const acc = accounts.find((a) => a.id === e.id);
+          const cls = e.expenseClassification ?? acc?.expenseClassification;
+          if (cls) return cls === 'indirect_overhead';
+          return acc?.subType === 'IndirectExpense';
+        });
+        const directTotal =
+          statements.profitAndLoss.directOperatingExpense ??
+          directExpenses.reduce((s, r) => s + r.amount, 0);
+        const indirectTotal =
+          statements.profitAndLoss.indirectOverheadExpense ??
+          indirectExpenses.reduce((s, r) => s + r.amount, 0);
+        const grossOperatingProfit =
+          statements.profitAndLoss.grossOperatingProfit ??
+          statements.profitAndLoss.totalIncome - directTotal;
 
-          <div className="bg-white border border-slate-200 rounded-lg p-5">
-            <h3 className="font-display text-sm font-semibold text-slate-900 border-b border-slate-200 pb-2 mb-3">
-              Income &amp; Net Profit
-            </h3>
-            <div className="space-y-1 text-xs">
-              {statements.profitAndLoss.incomes.map((i) => (
-                <button
-                  key={i.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedAccountId(String(i.id));
-                    setTab('ledger');
-                  }}
-                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 hover:bg-slate-50 text-left cursor-pointer"
-                >
-                  <span className="text-blue-700 font-medium">{i.accountName}</span>
-                  <span className="font-mono font-semibold">{formatINRDecimals(i.amount)}</span>
-                </button>
-              ))}
-              <div className="flex justify-between pt-3 font-bold text-sm">
-                <span>Total Income</span>
-                <span className="font-mono">{formatINRDecimals(statements.profitAndLoss.totalIncome)}</span>
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 tabular-nums">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 border-b border-slate-200 dark:border-slate-800 pb-2">
+                Expenses (Direct Operating vs. Indirect Overheads)
+              </h3>
+              <div className="space-y-1 text-xs">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-400 pb-1">
+                  Direct Operating Expenses (Trip &amp; Fleet)
+                </div>
+                {directExpenses.length === 0 ? (
+                  <div className="py-1.5 text-slate-400 dark:text-slate-500">No direct operating expenses recorded.</div>
+                ) : (
+                  directExpenses.map((e) => (
+                    <button
+                      key={e.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedAccountId(String(e.id));
+                        setTab('ledger');
+                      }}
+                      className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left cursor-pointer"
+                    >
+                      <span className="text-blue-700 dark:text-blue-400 font-medium">{e.accountName}</span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{formatINRDecimals(e.amount)}</span>
+                    </button>
+                  ))
+                )}
+                <div className="flex justify-between pt-2 pb-3 font-semibold text-slate-800 dark:text-slate-200">
+                  <span>Subtotal — Direct Operating</span>
+                  <span className="font-mono">{formatINRDecimals(directTotal)}</span>
+                </div>
+
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-700 dark:text-amber-400 pt-2 pb-1 border-t border-slate-200 dark:border-slate-800">
+                  Indirect / Office Overheads
+                </div>
+                {indirectExpenses.length === 0 ? (
+                  <div className="py-1.5 text-slate-400 dark:text-slate-500">No indirect office overheads recorded.</div>
+                ) : (
+                  indirectExpenses.map((e) => (
+                    <button
+                      key={e.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedAccountId(String(e.id));
+                        setTab('ledger');
+                      }}
+                      className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left cursor-pointer"
+                    >
+                      <span className="text-blue-700 dark:text-blue-400 font-medium">{e.accountName}</span>
+                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{formatINRDecimals(e.amount)}</span>
+                    </button>
+                  ))
+                )}
+                <div className="flex justify-between pt-2 pb-2 font-semibold text-slate-800 dark:text-slate-200">
+                  <span>Subtotal — Indirect Overheads</span>
+                  <span className="font-mono">{formatINRDecimals(indirectTotal)}</span>
+                </div>
+
+                <div className="flex justify-between pt-3 border-t border-slate-300 dark:border-slate-700 font-bold text-sm text-slate-900 dark:text-slate-100">
+                  <span>Total Expenses</span>
+                  <span className="font-mono">{formatINRDecimals(statements.profitAndLoss.totalExpense)}</span>
+                </div>
               </div>
-              <div className="flex justify-between pt-3 border-t border-slate-300 font-bold text-base text-blue-700">
-                <span>Net Profit / (Loss)</span>
-                <span className="font-mono">{formatINRDecimals(statements.profitAndLoss.netProfit)}</span>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5">
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 border-b border-slate-200 dark:border-slate-800 pb-2 mb-3">
+                Income &amp; Net Profit
+              </h3>
+              <div className="space-y-1 text-xs">
+                {statements.profitAndLoss.incomes.map((i) => (
+                  <button
+                    key={i.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedAccountId(String(i.id));
+                      setTab('ledger');
+                    }}
+                    className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left cursor-pointer"
+                  >
+                    <span className="text-blue-700 dark:text-blue-400 font-medium">{i.accountName}</span>
+                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{formatINRDecimals(i.amount)}</span>
+                  </button>
+                ))}
+                <div className="flex justify-between pt-3 font-bold text-sm text-slate-900 dark:text-slate-100">
+                  <span>Total Income</span>
+                  <span className="font-mono">{formatINRDecimals(statements.profitAndLoss.totalIncome)}</span>
+                </div>
+                <div className="flex justify-between pt-2 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  <span>Gross Operating Profit (Income − Direct Operating)</span>
+                  <span className="font-mono">{formatINRDecimals(grossOperatingProfit)}</span>
+                </div>
+                <div className="flex justify-between pt-3 border-t border-slate-300 dark:border-slate-700 font-bold text-base text-blue-700 dark:text-blue-400">
+                  <span>Net Profit / (Loss)</span>
+                  <span className="font-mono">{formatINRDecimals(statements.profitAndLoss.netProfit)}</span>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ================= TAB 7: BALANCE SHEET ================= */}
       {tab === 'balance' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 tabular-nums">
-          <div className="bg-white border border-slate-200 rounded-lg p-5">
-            <h3 className="font-display text-sm font-semibold text-slate-900 border-b border-slate-200 pb-2 mb-3">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5">
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 border-b border-slate-200 dark:border-slate-800 pb-2 mb-3">
               Liabilities &amp; Equity
             </h3>
             <div className="space-y-1 text-xs">
@@ -3320,13 +3687,13 @@ export function AccountingView() {
                     setSelectedAccountId(String(e.id));
                     setTab('ledger');
                   }}
-                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 hover:bg-slate-50 text-left cursor-pointer"
+                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left cursor-pointer text-slate-800 dark:text-slate-200"
                 >
                   <span>{e.accountName}</span>
                   <span className="font-mono font-semibold">{formatINRDecimals(e.amount)}</span>
                 </button>
               ))}
-              <div className="flex justify-between py-1.5 px-1 border-b border-slate-100 font-semibold text-blue-700">
+              <div className="flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 font-semibold text-blue-700 dark:text-blue-400">
                 <span>Current Period Net Profit</span>
                 <span className="font-mono">
                   {formatINRDecimals(statements.balanceSheet.currentPeriodProfit)}
@@ -3340,13 +3707,13 @@ export function AccountingView() {
                     setSelectedAccountId(String(l.id));
                     setTab('ledger');
                   }}
-                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 hover:bg-slate-50 text-left cursor-pointer"
+                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left cursor-pointer"
                 >
-                  <span className="text-blue-700 font-medium">{l.accountName}</span>
-                  <span className="font-mono font-semibold">{formatINRDecimals(l.amount)}</span>
+                  <span className="text-blue-700 dark:text-blue-400 font-medium">{l.accountName}</span>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{formatINRDecimals(l.amount)}</span>
                 </button>
               ))}
-              <div className="flex justify-between pt-3 font-bold text-sm">
+              <div className="flex justify-between pt-3 font-bold text-sm text-slate-900 dark:text-slate-100">
                 <span>Total Liabilities &amp; Equity</span>
                 <span className="font-mono">
                   {formatINRDecimals(statements.balanceSheet.totalLiabilitiesAndEquity)}
@@ -3355,8 +3722,8 @@ export function AccountingView() {
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-lg p-5">
-            <h3 className="font-display text-sm font-semibold text-slate-900 border-b border-slate-200 pb-2 mb-3">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-5">
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 border-b border-slate-200 dark:border-slate-800 pb-2 mb-3">
               Assets
             </h3>
             <div className="space-y-1 text-xs">
@@ -3368,13 +3735,13 @@ export function AccountingView() {
                     setSelectedAccountId(String(a.id));
                     setTab('ledger');
                   }}
-                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 hover:bg-slate-50 text-left cursor-pointer"
+                  className="w-full flex justify-between py-1.5 px-1 border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 text-left cursor-pointer"
                 >
-                  <span className="text-blue-700 font-medium">{a.accountName}</span>
-                  <span className="font-mono font-semibold">{formatINRDecimals(a.amount)}</span>
+                  <span className="text-blue-700 dark:text-blue-400 font-medium">{a.accountName}</span>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{formatINRDecimals(a.amount)}</span>
                 </button>
               ))}
-              <div className="flex justify-between pt-3 font-bold text-sm">
+              <div className="flex justify-between pt-3 font-bold text-sm text-slate-900 dark:text-slate-100">
                 <span>Total Assets</span>
                 <span className="font-mono">{formatINRDecimals(statements.balanceSheet.totalAssets)}</span>
               </div>
@@ -3387,50 +3754,50 @@ export function AccountingView() {
       {tab === 'taxation' && (
         <div className="space-y-5 tabular-nums">
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
-            <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-slate-500">Output GST (Freight LRs)</div>
-              <div className="font-mono font-bold text-lg text-slate-900 mt-1">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4">
+              <div className="text-slate-500 dark:text-slate-400">Output GST (Freight LRs)</div>
+              <div className="font-mono font-bold text-lg text-slate-900 dark:text-slate-100 mt-1">
                 {formatINRDecimals(taxSummary.outputTotal)}
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 CGST {formatINRDecimals(taxSummary.outputCgst)} · SGST {formatINRDecimals(taxSummary.outputSgst)}
               </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-slate-500">Input GST Credit (Purchase ITC)</div>
-              <div className="font-mono font-bold text-lg text-emerald-700 mt-1">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4">
+              <div className="text-slate-500 dark:text-slate-400">Input GST Credit (Purchase ITC)</div>
+              <div className="font-mono font-bold text-lg text-emerald-700 dark:text-emerald-400 mt-1">
                 {formatINRDecimals(taxSummary.inputCgst + taxSummary.inputSgst + taxSummary.inputIgst)}
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 CGST {formatINRDecimals(taxSummary.inputCgst)} · SGST {formatINRDecimals(taxSummary.inputSgst)} · IGST {formatINRDecimals(taxSummary.inputIgst)}
               </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-slate-500">Net GST Liability (Output - ITC)</div>
-              <div className="font-mono font-bold text-lg text-blue-700 mt-1">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4">
+              <div className="text-slate-500 dark:text-slate-400">Net GST Liability (Output - ITC)</div>
+              <div className="font-mono font-bold text-lg text-blue-700 dark:text-blue-400 mt-1">
                 {formatINRDecimals(
                   taxSummary.outputTotal -
                     (taxSummary.inputCgst + taxSummary.inputSgst + taxSummary.inputIgst)
                 )}
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">GSTR-3B Net Offset Summary</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">GSTR-3B Net Offset Summary</div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="text-slate-500">TDS 194C Deducted Payable</div>
-              <div className="font-mono font-bold text-lg text-red-700 mt-1">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4">
+              <div className="text-slate-500 dark:text-slate-400">TDS 194C Deducted Payable</div>
+              <div className="font-mono font-bold text-lg text-red-700 dark:text-red-400 mt-1">
                 {formatINRDecimals(taxSummary.tdsPayable)}
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">Purchase Vendor TDS Liability</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">Purchase Vendor TDS Liability</div>
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 font-display text-sm font-semibold text-slate-900">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
               Purchase Input Tax Credit (GSTR-2B Match Register)
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-left">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                   <tr>
                     <th className="py-2.5 px-3 font-semibold">Bill No</th>
                     <th className="py-2.5 px-3 font-semibold">Supplier</th>
@@ -3441,10 +3808,10 @@ export function AccountingView() {
                     <th className="py-2.5 px-3 font-semibold text-right">IGST</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                   {purchaseBills.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                      <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
                         No purchase bills with Input Tax Credit recorded yet.
                       </td>
                     </tr>
@@ -3455,12 +3822,12 @@ export function AccountingView() {
                         <tr
                           key={pb.id}
                           onClick={() => setSelectedPurchaseBill(pb)}
-                          className="hover:bg-slate-50 cursor-pointer"
+                          className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer text-slate-700 dark:text-slate-300"
                         >
-                          <td className="py-2 px-3 font-mono font-semibold text-blue-700">
+                          <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">
                             {pb.billNumber}
                           </td>
-                          <td className="py-2 px-3">{sup?.supplierName || '-'}</td>
+                          <td className="py-2 px-3 text-slate-900 dark:text-slate-100">{sup?.supplierName || '-'}</td>
                           <td className="py-2 px-3 font-mono">{sup?.gstin || 'Unregistered'}</td>
                           <td className="py-2 px-3 text-right font-mono">
                             {formatINRDecimals(pb.subtotal)}
@@ -3488,14 +3855,14 @@ export function AccountingView() {
       {/* ================= TAB 9: BANK RECONCILIATION (BRS & CHEQUES) ================= */}
       {tab === 'brs' && (
         <div className="space-y-4">
-          <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">
-              <Landmark className="w-5 h-5 text-blue-700" />
+              <Landmark className="w-5 h-5 text-blue-700 dark:text-blue-400" />
               <div>
-                <h2 className="font-display text-sm font-semibold text-slate-900">
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Bank Reconciliation Statement (BRS) &amp; Cheque Tracker
                 </h2>
-                <div className="text-xs text-slate-500">
+                <div className="text-xs text-slate-500 dark:text-slate-400">
                   Mark cheque or NEFT bank statement clearing dates across company accounts
                 </div>
               </div>
@@ -3504,7 +3871,7 @@ export function AccountingView() {
               <select
                 value={String(activeBrsAcctId)}
                 onChange={(e) => setBrsAccountId(e.target.value)}
-                className="px-3 py-1.5 border border-slate-300 rounded-lg bg-white"
+                className="px-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
               >
                 {accounts
                   .filter((a) => a.subType === 'Bank' || a.subType === 'Cash')
@@ -3521,8 +3888,8 @@ export function AccountingView() {
                   onClick={() => setBrsStatusFilter(st)}
                   className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${
                     brsStatusFilter === st
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-slate-700 border-slate-300'
+                      ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
                   }`}
                 >
                   {st}
@@ -3531,7 +3898,7 @@ export function AccountingView() {
               <button
                 type="button"
                 onClick={handleExportBrsCsv}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-medium cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>CSV</span>
@@ -3539,9 +3906,9 @@ export function AccountingView() {
             </div>
           </div>
 
-          <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
             <table className="w-full text-xs text-left tabular-nums">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+              <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                 <tr>
                   <th className="py-2.5 px-3 font-semibold">Date</th>
                   <th className="py-2.5 px-3 font-semibold">Voucher No</th>
@@ -3552,10 +3919,10 @@ export function AccountingView() {
                   <th className="py-2.5 px-3 font-semibold text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {brsVouchers.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-slate-500">
+                    <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
                       No bank or cash vouchers match this filter.
                     </td>
                   </tr>
@@ -3564,15 +3931,15 @@ export function AccountingView() {
                     <tr
                       key={v.id}
                       onClick={() => setSelectedVoucher(v)}
-                      className="hover:bg-slate-50 cursor-pointer"
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer text-slate-700 dark:text-slate-300"
                     >
                       <td className="py-2 px-3 font-mono">{formatDateIN(v.voucherDate)}</td>
-                      <td className="py-2 px-3 font-mono font-semibold text-blue-700">
+                      <td className="py-2 px-3 font-mono font-semibold text-blue-700 dark:text-blue-400">
                         {v.voucherNumber}
                       </td>
                       <td className="py-2 px-3 font-mono">{v.chequeNo || v.referenceNo || '-'}</td>
                       <td className="py-2 px-3 max-w-sm truncate">{v.narration}</td>
-                      <td className="py-2 px-3 text-right font-mono font-semibold">
+                      <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
                         {formatINRDecimals(v.totalDebit)}
                       </td>
                       <td className="py-2 px-3 font-mono">
@@ -3585,8 +3952,8 @@ export function AccountingView() {
                             onClick={() => void handleToggleReconcile(v)}
                             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-semibold cursor-pointer ${
                               v.bankReconciled
-                                ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
-                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                                ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300'
+                                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                             }`}
                           >
                             <CheckCircle2 className="w-3 h-3" />
@@ -3606,37 +3973,37 @@ export function AccountingView() {
       {/* ================= PURCHASE BILL INSPECTOR MODAL ================= */}
       {selectedPurchaseBill && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4"
           onClick={() => setSelectedPurchaseBill(null)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 text-xs"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-3xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 text-xs text-slate-800 dark:text-slate-200"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Transporter Header from Company Settings */}
-            <div className="border-b border-slate-200 pb-3 flex justify-between items-start">
+            <div className="border-b border-slate-200 dark:border-slate-800 pb-3 flex justify-between items-start">
               <div>
-                <h3 className="font-display text-sm font-bold text-slate-900 uppercase">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100 uppercase">
                   {erp?.activeCompany.name}
                 </h3>
-                <div className="text-[11px] text-slate-500">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}{erp?.activeCompany.city} {erp?.activeCompany.state} - {erp?.activeCompany.pincode}
                 </div>
               </div>
-              <div className="text-right text-[11px] font-mono text-slate-600">
-                <div>GSTIN: <strong className="text-slate-900">{erp?.activeCompany.gstin || 'N/A'}</strong></div>
+              <div className="text-right text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                <div>GSTIN: <strong className="text-slate-900 dark:text-slate-100">{erp?.activeCompany.gstin || 'N/A'}</strong></div>
                 <div>Ph: {erp?.activeCompany.phone || 'N/A'}</div>
               </div>
             </div>
 
-            <div className="flex items-start justify-between border-b border-slate-200 pb-3">
+            <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div>
-                <div className="font-mono font-bold text-base text-blue-700">
+                <div className="font-mono font-bold text-base text-blue-700 dark:text-blue-400">
                   {selectedPurchaseBill.billNumber}
                 </div>
-                <div className="text-slate-600">
+                <div className="text-slate-600 dark:text-slate-400">
                   Supplier:{' '}
-                  <strong>
+                  <strong className="text-slate-900 dark:text-slate-100">
                     {suppliers.find((s) => s.id === selectedPurchaseBill.supplierId)?.supplierName || '-'}
                   </strong>{' '}
                   · Vendor Inv: <span className="font-mono">{selectedPurchaseBill.vendorBillNo}</span> · Date{' '}
@@ -3647,18 +4014,18 @@ export function AccountingView() {
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 font-semibold rounded-lg cursor-pointer"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 font-semibold rounded-lg cursor-pointer"
                 >
-                  <Printer className="w-3.5 h-3.5 text-blue-700" />
+                  <Printer className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                   <span>Print Bill</span>
                 </button>
                 {canWrite && (
                   <button
                     type="button"
                     onClick={() => startEditPurchaseBill(selectedPurchaseBill)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 font-semibold rounded-lg cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 font-semibold rounded-lg cursor-pointer"
                   >
-                    <Pencil className="w-3.5 h-3.5 text-blue-700" />
+                    <Pencil className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                     <span>Edit Bill</span>
                   </button>
                 )}
@@ -3666,7 +4033,7 @@ export function AccountingView() {
                   <button
                     type="button"
                     onClick={() => jumpToPayPurchaseBill(selectedPurchaseBill)}
-                    className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white font-semibold rounded-lg cursor-pointer"
+                    className="px-3 py-1.5 bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white font-semibold rounded-lg cursor-pointer"
                   >
                     Pay Against Bill
                   </button>
@@ -3675,16 +4042,16 @@ export function AccountingView() {
                   <button
                     type="button"
                     onClick={() => void handleViewDocument(selectedPurchaseBill.attachmentDocId!)}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-50 font-semibold rounded-lg cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 font-semibold rounded-lg cursor-pointer"
                   >
-                    <FileText className="w-3.5 h-3.5 text-blue-700" />
+                    <FileText className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                     <span>View Bill Scan</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => setSelectedPurchaseBill(null)}
-                  className="p-1.5 text-slate-500 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -3705,15 +4072,15 @@ export function AccountingView() {
               return (
                 <>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 tabular-nums">
-                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-                      <div className="text-slate-500">Taxable Subtotal</div>
-                      <div className="font-mono font-bold text-sm">
+                    <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <div className="text-slate-500 dark:text-slate-400">Taxable Subtotal</div>
+                      <div className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
                         {formatINRDecimals(selectedPurchaseBill.subtotal)}
                       </div>
                     </div>
-                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-                      <div className="text-slate-500">Input GST ({selectedPurchaseBill.gstMode})</div>
-                      <div className="font-mono font-bold text-sm">
+                    <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <div className="text-slate-500 dark:text-slate-400">Input GST ({selectedPurchaseBill.gstMode})</div>
+                      <div className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
                         {formatINRDecimals(
                           selectedPurchaseBill.cgstAmount +
                             selectedPurchaseBill.sgstAmount +
@@ -3721,23 +4088,23 @@ export function AccountingView() {
                         )}
                       </div>
                     </div>
-                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-                      <div className="text-slate-500">Net Payable (after TDS)</div>
-                      <div className="font-mono font-bold text-sm">
+                    <div className="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg">
+                      <div className="text-slate-500 dark:text-slate-400">Net Payable (after TDS)</div>
+                      <div className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
                         {formatINRDecimals(selectedPurchaseBill.netPayable)}
                       </div>
                     </div>
-                    <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg">
-                      <div className="text-red-700">Balance Due</div>
-                      <div className="font-mono font-bold text-sm text-red-800">
+                    <div className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 rounded-lg">
+                      <div className="text-red-700 dark:text-red-400">Balance Due</div>
+                      <div className="font-mono font-bold text-sm text-red-800 dark:text-red-300">
                         {formatINRDecimals(due)}
                       </div>
                     </div>
                   </div>
 
-                  <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
                     <table className="w-full text-xs text-left tabular-nums">
-                      <thead className="bg-slate-50 border-b border-slate-200">
+                      <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                         <tr>
                           <th className="py-2 px-3">Item Description</th>
                           <th className="py-2 px-3">HSN</th>
@@ -3747,10 +4114,10 @@ export function AccountingView() {
                           <th className="py-2 px-3 text-right">Total</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                         {items.map((it) => (
                           <tr key={it.id}>
-                            <td className="py-2 px-3 font-medium">{it.itemDescription}</td>
+                            <td className="py-2 px-3 font-medium text-slate-900 dark:text-slate-100">{it.itemDescription}</td>
                             <td className="py-2 px-3 font-mono">{it.hsnCode || '-'}</td>
                             <td className="py-2 px-3 text-right font-mono">
                               {it.quantity} {it.unit}
@@ -3761,7 +4128,7 @@ export function AccountingView() {
                             <td className="py-2 px-3 text-right font-mono">
                               {it.gstRate}% ({formatINRDecimals(it.gstAmount)})
                             </td>
-                            <td className="py-2 px-3 text-right font-mono font-semibold">
+                            <td className="py-2 px-3 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
                               {formatINRDecimals(it.lineTotal)}
                             </td>
                           </tr>
@@ -3771,11 +4138,11 @@ export function AccountingView() {
                   </div>
 
                   {payments.length > 0 && (
-                    <div className="border border-slate-200 rounded-lg overflow-hidden">
-                      <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 font-semibold text-slate-800">
+                    <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+                      <div className="px-3 py-2 bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 font-semibold text-slate-800 dark:text-slate-200">
                         Payment Allocations ({payments.length})
                       </div>
-                      <div className="divide-y divide-slate-100">
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                         {payments.map((p) => {
                           const v = vouchers.find((x) => x.id === p.voucherId);
                           return (
@@ -3786,7 +4153,7 @@ export function AccountingView() {
                               <span>
                                 {v?.voucherNumber || `Voucher #${p.voucherId}`} · {formatDateIN(p.paymentDate)}
                               </span>
-                              <span className="font-semibold text-emerald-700">
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                                 {formatINRDecimals(p.allocatedAmount)}
                               </span>
                             </div>
@@ -3805,35 +4172,35 @@ export function AccountingView() {
       {/* ================= BALANCED VOUCHER INSPECTOR MODAL ================= */}
       {selectedVoucher && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4"
           onClick={() => setSelectedVoucher(null)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full p-5 space-y-4 text-xs"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-2xl w-full p-5 space-y-4 text-xs text-slate-800 dark:text-slate-200"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Transporter Header from Company Settings */}
-            <div className="border-b border-slate-200 pb-3 flex justify-between items-start">
+            <div className="border-b border-slate-200 dark:border-slate-800 pb-3 flex justify-between items-start">
               <div>
-                <h3 className="font-display text-sm font-bold text-slate-900 uppercase">
+                <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100 uppercase">
                   {erp?.activeCompany.name}
                 </h3>
-                <div className="text-[11px] text-slate-500">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
                   {erp?.activeCompany.address ? `${erp.activeCompany.address}, ` : ''}{erp?.activeCompany.city} {erp?.activeCompany.state} - {erp?.activeCompany.pincode}
                 </div>
               </div>
-              <div className="text-right text-[11px] font-mono text-slate-600">
-                <div>GSTIN: <strong className="text-slate-900">{erp?.activeCompany.gstin || 'N/A'}</strong></div>
+              <div className="text-right text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                <div>GSTIN: <strong className="text-slate-900 dark:text-slate-100">{erp?.activeCompany.gstin || 'N/A'}</strong></div>
                 <div>Ph: {erp?.activeCompany.phone || 'N/A'}</div>
               </div>
             </div>
 
-            <div className="flex items-start justify-between border-b border-slate-200 pb-3">
+            <div className="flex items-start justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div>
-                <div className="font-mono font-bold text-base text-blue-700">
+                <div className="font-mono font-bold text-base text-blue-700 dark:text-blue-400">
                   {selectedVoucher.voucherNumber} · {selectedVoucher.voucherType} Voucher
                 </div>
-                <div className="text-slate-500 font-mono">
+                <div className="text-slate-500 dark:text-slate-400 font-mono">
                   Date: {formatDateIN(selectedVoucher.voucherDate)}
                   {selectedVoucher.chequeNo ? ` · Chq: ${selectedVoucher.chequeNo}` : ''}
                   {selectedVoucher.referenceNo ? ` · Ref: ${selectedVoucher.referenceNo}` : ''}
@@ -3844,16 +4211,16 @@ export function AccountingView() {
                   <button
                     type="button"
                     onClick={() => startEditVoucher(selectedVoucher)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 rounded-lg font-semibold hover:bg-slate-50 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg font-semibold hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
                   >
-                    <Pencil className="w-3.5 h-3.5 text-blue-700" />
+                    <Pencil className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
                     <span>Edit</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 rounded-lg font-semibold hover:bg-slate-50 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded-lg font-semibold hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print</span>
@@ -3861,27 +4228,27 @@ export function AccountingView() {
                 <button
                   type="button"
                   onClick={() => setSelectedVoucher(null)}
-                  className="p-1.5 text-slate-500 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="p-1.5 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
 
-            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-slate-700">
+            <div className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-3 text-slate-700 dark:text-slate-300">
               {selectedVoucher.narration}
             </div>
 
-            <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
               <table className="w-full text-xs text-left tabular-nums">
-                <thead className="bg-slate-50 border-b border-slate-200">
+                <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                   <tr>
                     <th className="py-2 px-3">Ledger Account</th>
                     <th className="py-2 px-3 text-right">Debit (₹)</th>
                     <th className="py-2 px-3 text-right">Credit (₹)</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                   {voucherLines
                     .filter((l) => l.voucherId === selectedVoucher.id)
                     .map((l) => {
@@ -3889,8 +4256,8 @@ export function AccountingView() {
                       return (
                         <tr key={l.id}>
                           <td className="py-2 px-3">
-                            <span className="font-mono text-slate-500 mr-1.5">{acc?.code}</span>
-                            <span className="font-medium text-slate-900">
+                            <span className="font-mono text-slate-500 dark:text-slate-400 mr-1.5">{acc?.code}</span>
+                            <span className="font-medium text-slate-900 dark:text-slate-100">
                               {acc?.accountName || `Account #${l.accountId}`}
                             </span>
                           </td>
@@ -3904,7 +4271,7 @@ export function AccountingView() {
                       );
                     })}
                 </tbody>
-                <tfoot className="bg-slate-50 border-t border-slate-300 font-bold">
+                <tfoot className="bg-slate-50 dark:bg-slate-950 border-t border-slate-300 dark:border-slate-700 font-bold text-slate-900 dark:text-slate-100">
                   <tr>
                     <td className="py-2 px-3">Balanced Total</td>
                     <td className="py-2 px-3 text-right font-mono">
@@ -3980,11 +4347,11 @@ export function AccountingView() {
 
         return (
           <div
-            className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+            className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
             onClick={() => setSelectedInvoice(null)}
           >
             <div
-              className="bg-white border border-slate-300 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs"
+              className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl max-w-3xl w-full my-auto shadow-2xl overflow-hidden text-xs"
               onClick={(e) => e.stopPropagation()}
             >
               <style>{printPageRule}</style>
@@ -4065,7 +4432,7 @@ export function AccountingView() {
               </div>
 
               {invoicePrintLayoutMode === 'configured_sheet' ? (
-                <div className="p-5 bg-slate-100 print:p-0 print:bg-white">
+                <div className="p-5 bg-slate-100 dark:bg-slate-950 print:p-0 print:bg-white">
                   <DynamicPrintDocument
                     printConfig={bPrintCfg}
                     company={erp?.activeCompany}
@@ -4360,32 +4727,46 @@ export function AccountingView() {
       {/* ================= ADD LEDGER ACCOUNT MODAL ================= */}
       {showNewAccountModal && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4"
           onClick={() => setShowNewAccountModal(false)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-5 space-y-4 text-xs"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-lg w-full p-5 space-y-4 text-xs"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <h3 className="font-display text-sm font-bold text-slate-900">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="font-display text-sm font-bold text-slate-900 dark:text-slate-100">
                 {editingAccountId ? 'Edit Chart of Accounts Ledger' : 'Add Chart of Accounts Ledger'}
               </h3>
               <button
                 type="button"
                 onClick={() => setShowNewAccountModal(false)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSaveAccount} className="space-y-3">
+            <form onSubmit={handleSaveAccount} className="space-y-3 [&_input:not([type=checkbox])]:dark:bg-slate-950 [&_input:not([type=checkbox])]:dark:border-slate-700 [&_input:not([type=checkbox])]:dark:text-slate-100 [&_select]:dark:bg-slate-950 [&_select]:dark:border-slate-700 [&_select]:dark:text-slate-100">
               <DynamicFieldsGrid
                 config={editingAccountId ? coaTemplate.editConfig : coaTemplate.entryConfig}
+                moduleKey="chart_of_accounts"
                 customFields={acctCustomFields}
+                standardValues={newAcct as unknown as Record<string, unknown>}
                 onCustomFieldChange={(key, val) =>
                   setAcctCustomFields((prev) => ({ ...prev, [key]: val }))
                 }
+                onStandardFieldChange={(key, val) =>
+                  setNewAcct((prev) => ({ ...prev, [key]: String(val ?? '') }))
+                }
+                onBatchValuesChange={({ standardPatch, customPatch }) => {
+                  if (standardPatch && Object.keys(standardPatch).length > 0) {
+                    setNewAcct((prev) => ({ ...prev, ...standardPatch }));
+                  }
+                  if (customPatch && Object.keys(customPatch).length > 0) {
+                    setAcctCustomFields((prev) => ({ ...prev, ...customPatch }));
+                  }
+                }}
+                onValidationStateChange={({ blockErrors }) => setAcctCondBlockErrors(blockErrors)}
                 renderField={({ field }) => {
                   switch (field.key) {
                     case 'code':
@@ -4396,7 +4777,7 @@ export function AccountingView() {
                           value={newAcct.code}
                           onChange={(e) => setNewAcct({ ...newAcct, code: e.target.value.toUpperCase() })}
                           placeholder={field.placeholder || '5010'}
-                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono disabled:bg-slate-100"
+                          className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md font-mono disabled:bg-slate-100 dark:disabled:bg-slate-800/60"
                         />
                       );
                     case 'accountName':
@@ -4406,7 +4787,7 @@ export function AccountingView() {
                           value={newAcct.accountName}
                           onChange={(e) => setNewAcct({ ...newAcct, accountName: e.target.value })}
                           placeholder={field.placeholder || 'ICICI Bank Current A/c'}
-                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md"
+                          className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md"
                         />
                       );
                     case 'accountGroup':
@@ -4414,7 +4795,7 @@ export function AccountingView() {
                         <select
                           value={newAcct.accountGroup}
                           onChange={(e) => setNewAcct({ ...newAcct, accountGroup: e.target.value })}
-                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
+                          className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950"
                         >
                           <option value="Asset">Asset</option>
                           <option value="Liability">Liability</option>
@@ -4428,7 +4809,7 @@ export function AccountingView() {
                         <select
                           value={newAcct.subType}
                           onChange={(e) => setNewAcct({ ...newAcct, subType: e.target.value })}
-                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
+                          className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950"
                         >
                           <option value="Bank">Bank</option>
                           <option value="Cash">Cash</option>
@@ -4450,7 +4831,7 @@ export function AccountingView() {
                           min="0"
                           value={newAcct.openingBalance}
                           onChange={(e) => setNewAcct({ ...newAcct, openingBalance: e.target.value })}
-                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md font-mono text-right"
+                          className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md font-mono text-right"
                         />
                       );
                     case 'openingSide':
@@ -4458,7 +4839,7 @@ export function AccountingView() {
                         <select
                           value={newAcct.openingSide}
                           onChange={(e) => setNewAcct({ ...newAcct, openingSide: e.target.value })}
-                          className="w-full px-2.5 py-2 border border-slate-300 rounded-md bg-white"
+                          className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950"
                         >
                           <option value="Dr">Debit (Dr)</option>
                           <option value="Cr">Credit (Cr)</option>
@@ -4469,18 +4850,40 @@ export function AccountingView() {
                   }
                 }}
               />
-              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+              {newAcct.accountGroup === 'Expense' && (
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Expense Classification (Profit &amp; Loss Split)
+                  </label>
+                  <select
+                    value={newAcct.expenseClassification}
+                    onChange={(e) =>
+                      setNewAcct({
+                        ...newAcct,
+                        expenseClassification: e.target.value as 'direct_operating' | 'indirect_overhead',
+                        subType:
+                          e.target.value === 'indirect_overhead' ? 'IndirectExpense' : 'DirectExpense',
+                      })
+                    }
+                    className="w-full px-2.5 py-2 border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-950"
+                  >
+                    <option value="direct_operating">Direct Operating Expense (Diesel, Toll, Driver, Repair, Fleet)</option>
+                    <option value="indirect_overhead">Indirect / Office Overhead (Office Rent, Staff, Admin)</option>
+                  </select>
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setShowNewAccountModal(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-200 cursor-pointer"
+                  className="px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="px-4 py-2 rounded-lg bg-blue-700 text-white font-semibold hover:bg-blue-800 cursor-pointer"
+                  className="px-4 py-2 rounded-lg bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white font-semibold cursor-pointer"
                 >
                   {editingAccountId ? 'Save Changes' : 'Create Ledger'}
                 </button>
@@ -4502,20 +4905,20 @@ export function AccountingView() {
       {/* ================= BILL SCAN DOCUMENT PREVIEW MODAL ================= */}
       {previewDoc && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/75 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-slate-900/75 dark:bg-slate-950/85 flex items-center justify-center p-4"
           onClick={() => setPreviewDoc(null)}
         >
           <div
-            className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] overflow-hidden flex flex-col"
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl max-w-3xl w-full max-h-[90vh] overflow-hidden flex flex-col"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between text-xs">
-              <span className="font-mono font-semibold text-slate-900">{previewDoc.fileName}</span>
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">{previewDoc.fileName}</span>
               <div className="flex items-center gap-2">
                 <a
                   href={previewDoc.dataUrl}
                   download={previewDoc.fileName}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 rounded font-semibold hover:bg-slate-50"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 rounded font-semibold hover:bg-slate-50 dark:hover:bg-slate-700"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Download</span>
@@ -4523,13 +4926,13 @@ export function AccountingView() {
                 <button
                   type="button"
                   onClick={() => setPreviewDoc(null)}
-                  className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
+                  className="p-1 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
             </div>
-            <div className="p-4 overflow-auto flex-1 bg-slate-100 flex items-center justify-center">
+            <div className="p-4 overflow-auto flex-1 bg-slate-100 dark:bg-slate-950 flex items-center justify-center">
               {previewDoc.mimeType === 'application/pdf' ? (
                 <iframe
                   src={previewDoc.dataUrl}

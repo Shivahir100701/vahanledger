@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, Pencil, Plus, Printer, Search, Trash2, X } from 'lucide-react';
+import { Download, Pencil, Plus, Printer, Trash2, X } from 'lucide-react';
 import {
   apiRequest,
   CsvColumnDef,
@@ -17,6 +17,7 @@ import { DynamicPrintDocument } from './DynamicPrintDocument';
 import { downloadDynamicModulePdf } from '../lib/loading-pdf';
 import { getCompanyBranding } from '../lib/branding';
 import { ListColumnCustomizer } from './ListColumnCustomizer';
+import { SuggestFilterInput } from './SuggestFilterInput';
 
 export interface SupplierRow {
   id: number;
@@ -48,7 +49,15 @@ const emptySupplier = {
   status: 'active' as 'active' | 'inactive',
 };
 
-export function SuppliersMasterView() {
+export function SuppliersMasterView({
+  targetId,
+  targetIdentifier,
+  onTargetHandled,
+}: {
+  targetId?: number;
+  targetIdentifier?: string;
+  onTargetHandled?: () => void;
+} = {}) {
   const { erp, hasPermission } = useAuth();
   const { getModuleConfig, getListColumns } = useFormConfig();
   const supplierTemplate = getModuleConfig('supplier_master');
@@ -105,19 +114,33 @@ export function SuppliersMasterView() {
     });
   }, [rows, search, typeFilter]);
 
+  const [condBlockErrors, setCondBlockErrors] = useState<string[]>([]);
+
   const openCreate = () => {
     setEditingId(null);
     setError(null);
     setOcrBanner(null);
+    setCondBlockErrors([]);
     setCustomFields({});
     setForm(emptySupplier);
     setDrawerOpen(true);
   };
 
-  const openEdit = (r: SupplierRow) => {
+  const supplierSuggestions = useMemo(
+    () =>
+      rows.map((s) => ({
+        value: s.supplierName,
+        label: s.supplierName,
+        subLabel: [s.supplierType.replace(/_/g, ' '), s.gstin || s.mobile].filter(Boolean).join(' · '),
+      })),
+    [rows]
+  );
+
+  const openEdit = useCallback((r: SupplierRow) => {
     setEditingId(r.id);
     setError(null);
     setOcrBanner(null);
+    setCondBlockErrors([]);
     setCustomFields(r.customFields && typeof r.customFields === 'object' ? r.customFields : {});
     setForm({
       supplierName: r.supplierName,
@@ -133,7 +156,23 @@ export function SuppliersMasterView() {
       status: r.status,
     });
     setDrawerOpen(true);
-  };
+  }, []);
+
+  useEffect(() => {
+    if ((targetId || targetIdentifier) && rows.length > 0) {
+      const match = rows.find(
+        (r) =>
+          (targetId && r.id === targetId) ||
+          (targetIdentifier &&
+            (r.supplierName.toLowerCase() === targetIdentifier.toLowerCase() ||
+              (r.gstin && r.gstin.toUpperCase() === targetIdentifier.toUpperCase())))
+      );
+      if (match) {
+        openEdit(match);
+        onTargetHandled?.();
+      }
+    }
+  }, [targetId, targetIdentifier, rows, openEdit, onTargetHandled]);
 
   const applyOcrSupplier = (rec: OcrExtractedRecord) => {
     const f = rec.fields || {};
@@ -157,6 +196,10 @@ export function SuppliersMasterView() {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (condBlockErrors.length > 0) {
+      setError(condBlockErrors[0]);
+      return;
+    }
     try {
       setSaving(true);
       setError(null);
@@ -243,17 +286,17 @@ export function SuppliersMasterView() {
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="font-display text-2xl font-bold text-slate-900">Supplier & Fuel Pump Master</h1>
-          <p className="text-xs text-slate-500 mt-1">
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-100">Supplier & Fuel Pump Master</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
             Diesel bunks, tyre vendors, workshops, spare parts suppliers & attached vehicle owners
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <ListColumnCustomizer moduleKey="supplier_master" />
           <button
             type="button"
             onClick={handleExportSuppliersCsv}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>CSV</span>
@@ -273,7 +316,7 @@ export function SuppliersMasterView() {
               <button
                 type="button"
                 onClick={openCreate}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] text-white hover:bg-[var(--vl-accent-hover)] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>New Supplier</span>
@@ -284,24 +327,21 @@ export function SuppliersMasterView() {
       </div>
 
       {error && !drawerOpen && (
-        <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-700">{error}</div>
+        <div className="p-3 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 dark:bg-red-950/30 text-xs text-red-700 dark:text-red-300">{error}</div>
       )}
 
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3 rounded-lg border border-slate-200">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search supplier name, GSTIN, or mobile..."
-            className="w-full pl-9 pr-3 py-2 text-xs rounded-md border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-        </div>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+        <SuggestFilterInput
+          value={search}
+          onChange={setSearch}
+          suggestions={supplierSuggestions}
+          placeholder="Type 2+ chars to search supplier name, GSTIN, or mobile..."
+          className="flex-1 max-w-md"
+        />
         <select
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value)}
-          className="px-3 py-2 text-xs rounded-md border border-slate-200 bg-white"
+          className="px-3 py-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
         >
           <option value="all">All Categories</option>
           <option value="fuel_pump">Fuel Pump / Diesel Bunk</option>
@@ -313,11 +353,11 @@ export function SuppliersMasterView() {
         </select>
       </div>
 
-      <div className="rounded-lg bg-white border border-slate-200 overflow-hidden">
+      <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-semibold text-slate-600 dark:text-slate-400">
                 {visibleSupplierCols.map((col, idx) => (
                   <th
                     key={col.key}
@@ -331,7 +371,7 @@ export function SuppliersMasterView() {
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs">
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
               {loading ? (
                 <tr>
                   <td colSpan={visibleSupplierCols.length + 1} className="py-8 text-center text-slate-400">
@@ -340,7 +380,7 @@ export function SuppliersMasterView() {
                 </tr>
               ) : filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={visibleSupplierCols.length + 1} className="py-10 text-center text-slate-500">
+                  <td colSpan={visibleSupplierCols.length + 1} className="py-10 text-center text-slate-500 dark:text-slate-400">
                     No suppliers found.
                   </td>
                 </tr>
@@ -353,46 +393,46 @@ export function SuppliersMasterView() {
                       case 'supplierName':
                         return (
                           <td key={colKey} className={`py-2.5 ${pad}`}>
-                            <div className="font-semibold text-slate-900">{s.supplierName}</div>
-                            <div className="text-slate-500">{s.address || '-'}</div>
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">{s.supplierName}</div>
+                            <div className="text-slate-500 dark:text-slate-400">{s.address || '-'}</div>
                           </td>
                         );
                       case 'supplierType':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} capitalize text-slate-700`}>
+                          <td key={colKey} className={`py-2.5 ${pad} capitalize text-slate-700 dark:text-slate-300`}>
                             {s.supplierType.replace(/_/g, ' ')}
                           </td>
                         );
                       case 'gstin':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-700`}>
+                          <td key={colKey} className={`py-2.5 ${pad} font-mono text-slate-700 dark:text-slate-300`}>
                             {s.gstin || '-'}
                           </td>
                         );
                       case 'contact':
                         return (
                           <td key={colKey} className={`py-2.5 ${pad}`}>
-                            <div>{s.contactPerson || '-'}</div>
-                            <div className="font-mono text-slate-500">
+                            <div className="text-slate-800 dark:text-slate-200">{s.contactPerson || '-'}</div>
+                            <div className="font-mono text-slate-500 dark:text-slate-400">
                               {s.mobile} · {s.paymentTermsDays}d
                             </div>
                           </td>
                         );
                       case 'openingBalance':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-900`}>
+                          <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-900 dark:text-slate-100`}>
                             {formatINR(s.openingBalance)} {s.balanceType.toUpperCase()}
                           </td>
                         );
                       case 'paymentTermsDays':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-700`}>
+                          <td key={colKey} className={`py-2.5 ${pad} text-right font-mono tabular-nums text-slate-700 dark:text-slate-300`}>
                             {s.paymentTermsDays} days
                           </td>
                         );
                       case 'status':
                         return (
-                          <td key={colKey} className={`py-2.5 ${pad} capitalize font-medium text-slate-700`}>
+                          <td key={colKey} className={`py-2.5 ${pad} capitalize font-medium text-slate-700 dark:text-slate-300`}>
                             {s.status}
                           </td>
                         );
@@ -400,7 +440,7 @@ export function SuppliersMasterView() {
                         return (
                           <td
                             key={colKey}
-                            className={`py-2.5 ${pad} text-slate-700 ${
+                            className={`py-2.5 ${pad} text-slate-700 dark:text-slate-300 ${
                               col.align === 'right'
                                 ? 'text-right font-mono tabular-nums'
                                 : col.align === 'center'
@@ -408,30 +448,34 @@ export function SuppliersMasterView() {
                                 : ''
                             }`}
                           >
-                            {formatCustomFieldCellValue(s.customFields?.[colKey])}
+                            {formatCustomFieldCellValue(
+                              s.customFields?.[colKey],
+                              undefined,
+                              s.customFields?.[`${colKey}__label`]
+                            )}
                           </td>
                         );
                     }
                   };
                   return (
-                    <tr key={s.id} className="hover:bg-slate-50/80">
+                    <tr key={s.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/50">
                       {visibleSupplierCols.map((col, idx) => renderSupplierCell(col, idx))}
                       <td className="py-2.5 px-4 text-right whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => setPrintTarget(s)}
                         title={`Print ${s.supplierName} profile`}
-                        className="p-1.5 text-slate-500 hover:text-indigo-700 cursor-pointer"
+                        className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-400 cursor-pointer"
                       >
                         <Printer className="w-3.5 h-3.5" />
                       </button>
                       {hasPermission('masters.write') && (
-                        <button type="button" onClick={() => openEdit(s)} className="p-1.5 text-slate-500 hover:text-blue-700 cursor-pointer">
+                        <button type="button" onClick={() => openEdit(s)} className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 cursor-pointer">
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
                       )}
                       {hasPermission('masters.delete') && (
-                        <button type="button" onClick={() => setDeleteTarget(s)} className="p-1.5 text-slate-500 hover:text-red-700 cursor-pointer">
+                        <button type="button" onClick={() => setDeleteTarget(s)} className="p-1.5 text-slate-500 dark:text-slate-400 hover:text-red-700 dark:hover:text-red-400 cursor-pointer">
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )}
@@ -446,33 +490,47 @@ export function SuppliersMasterView() {
       </div>
 
       {drawerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40">
-          <div className="w-full max-w-lg bg-white h-full overflow-y-auto border-l border-slate-200 p-6 flex flex-col">
-            <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200">
-              <h2 className="font-display text-lg font-bold text-slate-900">
+        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 dark:bg-slate-950/75">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 h-full overflow-y-auto border-l border-slate-200 dark:border-slate-800 p-6 flex flex-col">
+            <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
+              <h2 className="font-display text-lg font-bold text-slate-900 dark:text-slate-100">
                 {editingId ? 'Edit Supplier' : 'New Supplier / Fuel Pump'}
               </h2>
               <div className="flex items-center gap-2">
                 <AiOcrButton compact label="AI OCR Bill" onClick={() => setOcrOpen(true)} />
-                <button type="button" onClick={() => setDrawerOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <button type="button" onClick={() => setDrawerOpen(false)} className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer">
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
             {ocrBanner && (
-              <div className="mt-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-800 flex items-center justify-between gap-2">
+              <div className="mt-4 p-3 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900/50 text-xs text-indigo-800 dark:text-indigo-200 flex items-center justify-between gap-2">
                 <span>{ocrBanner}</span>
-                <button type="button" onClick={() => setOcrBanner(null)} className="text-indigo-500 hover:text-indigo-800 cursor-pointer">
+                <button type="button" onClick={() => setOcrBanner(null)} className="text-indigo-500 dark:text-indigo-400 hover:text-indigo-800 dark:hover:text-indigo-200 cursor-pointer">
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
-            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">{error}</div>}
-            <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1">
+            {error && <div className="mt-4 p-3 rounded-lg bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300">{error}</div>}
+            <form onSubmit={handleSave} className="mt-5 space-y-4 flex-1 [&_input:not([type=checkbox])]:dark:bg-slate-950 [&_input:not([type=checkbox])]:dark:border-slate-700 [&_input:not([type=checkbox])]:dark:text-slate-100 [&_select]:dark:bg-slate-950 [&_select]:dark:border-slate-700 [&_select]:dark:text-slate-100 [&_textarea]:dark:bg-slate-950 [&_textarea]:dark:border-slate-700 [&_textarea]:dark:text-slate-100 [&_label]:dark:text-slate-300">
               <DynamicFieldsGrid
                 config={editingId ? supplierTemplate.editConfig : supplierTemplate.entryConfig}
+                moduleKey="supplier_master"
                 customFields={customFields}
+                standardValues={form as unknown as Record<string, unknown>}
                 onCustomFieldChange={(key, val) => setCustomFields((prev) => ({ ...prev, [key]: val }))}
+                onStandardFieldChange={(key, val) =>
+                  setForm((prev) => ({ ...prev, [key]: val }))
+                }
+                onBatchValuesChange={({ standardPatch, customPatch }) => {
+                  if (standardPatch && Object.keys(standardPatch).length > 0) {
+                    setForm((prev) => ({ ...prev, ...standardPatch }));
+                  }
+                  if (customPatch && Object.keys(customPatch).length > 0) {
+                    setCustomFields((prev) => ({ ...prev, ...customPatch }));
+                  }
+                }}
+                onValidationStateChange={({ blockErrors }) => setCondBlockErrors(blockErrors)}
                 renderField={({ field, inputClassName, style }) => {
                   switch (field.key) {
                     case 'supplierName':
@@ -600,9 +658,9 @@ export function SuppliersMasterView() {
                   }
                 }}
               />
-              <div className="pt-4 border-t border-slate-200 flex justify-end gap-2">
-                <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 cursor-pointer">Cancel</button>
-                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-700 text-white hover:bg-blue-800 cursor-pointer">
+              <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2">
+                <button type="button" onClick={() => setDrawerOpen(false)} className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">Cancel</button>
+                <button type="submit" disabled={saving} className="px-4 py-2 text-xs font-semibold rounded-lg bg-[var(--vl-accent)] text-white hover:bg-[var(--vl-accent-hover)] whitespace-nowrap shrink-0 cursor-pointer">
                   {saving ? 'Saving...' : 'Save Supplier'}
                 </button>
               </div>
@@ -613,14 +671,14 @@ export function SuppliersMasterView() {
 
       {printTarget && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto"
+          className="fixed inset-0 z-50 bg-slate-900/60 dark:bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto"
           onClick={() => setPrintTarget(null)}
         >
           <div
-            className="bg-white rounded-xl border border-slate-200 max-w-3xl w-full my-auto shadow-2xl overflow-hidden"
+            className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 max-w-3xl w-full my-auto shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between no-print">
+            <div className="bg-slate-900 dark:bg-slate-950 text-white px-4 py-3 flex items-center justify-between border-b border-slate-800 no-print">
               <span className="font-semibold text-xs">
                 Supplier Profile Print — {printTarget.supplierName}
               </span>
@@ -656,7 +714,7 @@ export function SuppliersMasterView() {
                 <button
                   type="button"
                   onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-blue-600 hover:bg-blue-500 text-white cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-[var(--vl-accent)] hover:bg-[var(--vl-accent-hover)] text-white cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
                   <span>Print</span>
@@ -670,7 +728,7 @@ export function SuppliersMasterView() {
                 </button>
               </div>
             </div>
-            <div className="p-5 bg-slate-100 print:p-0 print:bg-white">
+            <div className="p-5 bg-slate-100 dark:bg-slate-950 print:p-0 print:bg-white">
               <DynamicPrintDocument
                 printConfig={supplierTemplate.printConfig}
                 company={erp?.activeCompany}
